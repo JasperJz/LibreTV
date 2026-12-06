@@ -23,6 +23,104 @@ export interface SearchResultItem {
   /** 自定义源的 API 地址，详情请求需要 */
   sourceUrl?: string;
   isAdult?: boolean;
+  /** 源站给的拼音/英文检索名（vod_en，无空格小写），模糊搜索用它做拼音与英文别名匹配 */
+  enName?: string;
+  /** 类型标签（vod_class 拆分，如 剧情/动作/悬疑），片库筛选用 */
+  classTags?: string[];
+  /** 最近更新时间（vod_time_add，unix 秒） */
+  updatedAt?: number;
+  /** 模糊搜索的命中原因（精确/季名匹配/拼音/相近…），由服务端排序时标注 */
+  matchReason?: MatchReason;
+}
+
+export type MatchReason =
+  | 'exact'
+  | 'season'
+  | 'base'
+  | 'prefix'
+  | 'contains'
+  | 'alias'
+  | 'pinyin'
+  | 'tokens'
+  | 'fuzzy'
+  | 'similar';
+
+/** MacCMS 分类树节点（`ac=list` 响应里的 class 数组项） */
+export interface CmsCategory {
+  typeId: number;
+  parentId: number;
+  name: string;
+}
+
+/** 跨源合并后的片库叶子分类：同名分类在各源对应的 type_id 不同，查询时按源下发 */
+export interface CatalogLeaf {
+  name: string;
+  typeIds: { sourceKey: string; typeId: number }[];
+}
+
+export type CatalogGroupKey = 'movie' | 'tv' | 'variety' | 'anime' | 'other';
+
+export interface CatalogGroup {
+  key: CatalogGroupKey;
+  name: string;
+  leaves: CatalogLeaf[];
+}
+
+export interface LibraryCategoriesResponse {
+  catalog: CatalogGroup[];
+  sources: { sourceKey: string; ok: boolean; error?: string }[];
+}
+
+/** 片库条目：搜索结果 + 服务端归一化好的筛选字段 */
+export interface LibraryItem extends SearchResultItem {
+  classTags: string[];
+  areas: string[];
+  yearNum: number | null;
+}
+
+export interface LibraryResponse {
+  items: LibraryItem[];
+  page: number;
+  /** 任一可用源仍有下一页即为 true */
+  hasMore: boolean;
+  failures: { sourceKey: string; error: string; timedOut?: boolean }[];
+}
+
+/** 首页「自家源」推荐行的键；定义见 lib/home-rows.ts */
+export type HomeRowKey =
+  | 'latest'
+  | 'action'
+  | 'comedy'
+  | 'romance'
+  | 'scifi'
+  | 'drama'
+  | 'thriller'
+  | 'horror'
+  | 'tv-cn'
+  | 'tv-us'
+  | 'tv-kr'
+  | 'tv-jp'
+  | 'anime-cn'
+  | 'anime-jp'
+  | 'variety';
+
+export interface HomeRowSetting {
+  key: HomeRowKey;
+  enabled: boolean;
+}
+
+export interface RecommendRow {
+  key: HomeRowKey | 'custom';
+  /** custom 行（猜你喜欢）用的叶子分类名 */
+  leaf?: string;
+  title: string;
+  items: SearchResultItem[];
+  ok: boolean;
+  error?: string;
+}
+
+export interface RecommendResponse {
+  rows: RecommendRow[];
 }
 
 export interface VideoInfo {

@@ -212,3 +212,67 @@ describe('POST /api/search', () => {
     expect(unauthorized.status).toBe(401);
   });
 });
+
+describe('POST /api/search 模糊搜索', () => {
+  const SOURCE = { key: 'f', name: '模糊源', url: 'https://cms-fuzzy.example.com/api.php' };
+
+  function item(id: number, vod_name: string, extra: Record<string, unknown> = {}) {
+    return { vod_id: id, vod_name, type_name: '科幻片', vod_year: '2019', ...extra };
+  }
+
+  /** 模拟采集站：带「第二季」几乎没有结果，基础片名才有一堆 */
+  function mockSeasonSource(): ReturnType<typeof vi.fn> {
+    const fn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      const wd = url.searchParams.get('wd') ?? '';
+      if (wd === '流浪地球第二季') return new Response(cmsList([item(3, '流浪地球第二季')]));
+      if (wd === '流浪地球') {
+        return new Response(
+          cmsList([item(1, '流浪地球'), item(2, '流浪地球2'), item(4, '流浪地球[电影解说]'), item(5, '流浪者')])
+        );
+      }
+      return new Response(cmsList([]));
+    });
+    vi.stubGlobal('fetch', fn);
+    return fn;
+  }
+
+  it('带季名的查询会并发追加去季名的变体，结果按相关度排序并标注命中原因', async () => {
+    const fetchMock = mockSeasonSource();
+    const res = await POST(makeRequest({ wd: '流浪地球第二季', sources: [SOURCE], filterAdult: true }));
+    const data = (await res.json()) as {
+      list: Array<{ name: string; matchReason?: string }>;
+      failures: unknown[];
+    };
+    const queried = fetchMock.mock.calls.map((call) => new URL(String(call[0])).searchParams.get('wd'));
+    expect(queried.sort()).toEqual(['流浪地球', '流浪地球第二季']);
+    expect(data.failures).toEqual([]);
+    expect(data.list.map((i) => [i.name, i.matchReason])).toEqual([
+      ['流浪地球第二季', 'exact'],
+      ['流浪地球2', 'season'],
+      // 同分（同系列）保持采集站回传顺序
+      ['流浪地球', 'base'],
+      ['流浪地球[电影解说]', 'base'],
+    ]);
+  });
+
+  it('少字的中文查询：沾边结果被丢弃，相近的靠前', async () => {
+    // 采集站对「流浪球」做分词 OR，返回一堆沾边的目录
+    const fn = vi.fn(
+      async () =>
+        new Response(cmsList([item(9, '球状闪电'), item(8, '流浪者之歌'), item(1, '流浪地球'), item(2, '流浪地球2')]))
+    );
+    vi.stubGlobal('fetch', fn);
+    const res = await POST(makeRequest({ wd: '流浪球', sources: [SOURCE], filterAdult: true }));
+    const data = (await res.json()) as { list: Array<{ name: string; matchReason?: string }> };
+    expect(data.list.map((i) => i.name)).toEqual(['流浪地球', '流浪地球2']);
+    expect(data.list[0].matchReason).toBe('fuzzy');
+  });
+
+  it('fuzzy=false 时只按原样查一次，不过滤排序', async () => {
+    mockSeasonSource();
+    const res = await POST(makeRequest({ wd: '流浪地球第二季', sources: [SOURCE], filterAdult: true, fuzzy: false }));
+    const data = (await res.json()) as { list: Array<{ name: string }> };
+    expect(data.list.map((i) => i.name)).toEqual(['流浪地球第二季']);
+  });
+});

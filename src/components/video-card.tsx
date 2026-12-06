@@ -1,10 +1,11 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import type { SearchResultItem, SourceConfig } from '@/lib/types';
+import type { MatchReason, SearchResultItem, SourceConfig } from '@/lib/types';
 import { useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
 import { compactRemarks, formatRemarks, inferGroupRemarks } from '@/lib/remarks';
+import { MATCH_REASON_LABEL } from '@/lib/fuzzy-search';
 import { cn } from '@/lib/utils';
 import { SmartImage } from './smart-image';
 import { QualityBadge } from './quality-badge';
@@ -20,16 +21,21 @@ export interface AggregatedGroup {
   typeName?: string;
   pic?: string;
   remarks?: string;
+  /** 模糊搜索时命中得最好的那种匹配（精确命中不标记） */
+  matchReason?: MatchReason;
   items: SearchResultItem[];
 }
 
 function buildGroup(name: string, year: string | undefined, items: SearchResultItem[]): AggregatedGroup {
+  // 列表已按匹配分排序，取第一条带非精确匹配标记的条目作为整组的说明
+  const matched = items.find((i) => i.matchReason && i.matchReason !== 'exact');
   return {
     key: `${name}|${year ?? ''}|${items.map((i) => `${i.sourceKey}_${i.vodId}`).join(',')}`,
     name,
     year,
     typeName: items.find((i) => i.typeName)?.typeName,
     pic: items.find((i) => i.pic)?.pic,
+    matchReason: matched?.matchReason,
     // 同一部剧各源文案详略不同（「全34集」/「完结」/「更新至34集」），推到统一结论，
     // 否则同一部剧的来源列表会看起来状态各异
     remarks: inferGroupRemarks(items.map((i) => i.remarks)),
@@ -199,6 +205,11 @@ export function AggregatedCard({
             <div className="flex flex-wrap gap-1 mb-1.5">
               {group.typeName && <span className="tag bg-accent/15 text-accent">{group.typeName}</span>}
               {group.year && <span className="tag bg-purple-500/15 text-purple-600 dark:text-purple-300">{group.year}</span>}
+              {group.matchReason && (
+                <span className="tag bg-amber-500/15 text-amber-700 dark:text-amber-300" title="不是精确匹配，按片名相近程度找到">
+                  {MATCH_REASON_LABEL[group.matchReason]}
+                </span>
+              )}
               {adult && <span className="tag bg-pink-500/15 text-pink-600 dark:text-pink-400">(18+)</span>}
               {/* 单源卡片没有展开列表，画质只能在这里露出；失败态可点重试 */}
               {singleKey && (

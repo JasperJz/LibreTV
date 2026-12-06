@@ -21,7 +21,9 @@ import { loadCacheSettings, saveCacheSettings, getCacheSummary, clearVideoCache,
 import { EmptyState, Spinner } from './states';
 import { useSourceProbe } from './use-source-probe';
 import { allLiveSources, isInDisabledSubscription, isSourceDisabled, keyBelongsToSubscription, resolveSource, subKeyPrefix, useAppStore } from '@/lib/store';
-import type { SourceConfig } from '@/lib/types';
+import type { HomeRowSetting, SourceConfig } from '@/lib/types';
+import { homeRowDef } from '@/lib/home-rows';
+import { clearTitleIndex, titleIndexSize } from '@/lib/title-index';
 import { useToast } from './toast';
 import { formatRelativeTime, hostnameOf, validateSourceUrl, cn } from '@/lib/utils';
 import { exportConfig, importConfig } from '@/lib/db';
@@ -778,7 +780,127 @@ function HomePanel() {
         />
         <DoubanCategoryEditor />
       </div>
+
+      <SectionTitle title="首页推荐行" hint="直接从你勾选的点播源按分类拉取，排在豆瓣推荐前面；关掉的行不显示" />
+      <div className="space-y-3">
+        <HomeRowsEditor />
+        <ToggleRow
+          label="猜你喜欢"
+          description="根据你最近看过的内容，在推荐行最前面加一行同类影片（只记在本机）"
+          checked={store.forYouEnabled}
+          onChange={(v) => store.updateSettings({ forYouEnabled: v })}
+        />
+      </div>
+
+      <SectionTitle title="搜索与片库" hint="模糊搜索会多试几种写法（去标点、季名、简繁）；片名索引存在本机浏览器里" />
+      <div className="space-y-3">
+        <ToggleRow
+          label="模糊搜索"
+          description="拼错英文、带「第二季」、只记得部分片名时也能找到；关闭则完全按原样搜"
+          checked={store.fuzzySearchEnabled}
+          onChange={(v) => store.updateSettings({ fuzzySearchEnabled: v })}
+        />
+        <TitleIndexRow />
+      </div>
     </section>
+  );
+}
+
+/** 首页推荐行编辑：开关 + 上下移；顺序即首页展示顺序 */
+function HomeRowsEditor() {
+  const homeRows = useAppStore((s) => s.homeRows);
+  const updateSettings = useAppStore((s) => s.updateSettings);
+
+  const replace = (next: HomeRowSetting[]) => updateSettings({ homeRows: next });
+  const move = (index: number, delta: number) => {
+    const target = index + delta;
+    if (target < 0 || target >= homeRows.length) return;
+    const next = [...homeRows];
+    [next[index], next[target]] = [next[target], next[index]];
+    replace(next);
+  };
+
+  return (
+    <ul className="rounded-lg border border-line divide-y divide-line" aria-label="推荐行列表">
+      {homeRows.map((row, index) => {
+        const def = homeRowDef(row.key) ?? { title: row.key, hint: '' };
+        return (
+          <li key={row.key} className="flex items-center gap-2 px-3 py-2">
+            <Switch checked={row.enabled} onChange={(v) => replace(homeRows.map((r, i) => (i === index ? { ...r, enabled: v } : r)))} label={def.title} />
+            <div className="flex-1 min-w-0">
+              <p className="text-sm text-content">{def.title}</p>
+              <p className="text-xs text-faint truncate">{def.hint}</p>
+            </div>
+            <button
+              type="button"
+              className="btn-ghost btn-sm !px-2"
+              aria-label={`上移${def.title}`}
+              disabled={index === 0}
+              onClick={() => move(index, -1)}
+            >
+              ↑
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-sm !px-2"
+              aria-label={`下移${def.title}`}
+              disabled={index === homeRows.length - 1}
+              onClick={() => move(index, 1)}
+            >
+              ↓
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** 本机片名索引开关 + 条目数 + 清空；条目数异步读取，失败不提示 */
+function TitleIndexRow() {
+  const titleIndexEnabled = useAppStore((s) => s.titleIndexEnabled);
+  const updateSettings = useAppStore((s) => s.updateSettings);
+  const [size, setSize] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!titleIndexEnabled) return;
+    let cancelled = false;
+    titleIndexSize()
+      .then((n) => {
+        if (!cancelled) setSize(n);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [titleIndexEnabled]);
+
+  return (
+    <div className="flex items-center justify-between gap-3">
+      <div className="flex-1 min-w-0">
+        <ToggleRow
+          label="本机片名索引"
+          description={
+            size === null
+              ? '记住搜过 / 浏览过的片名，搜不到时补一组相近影片'
+              : `记住搜过 / 浏览过的片名，搜不到时补一组相近影片（已索引 ${size} 条）`
+          }
+          checked={titleIndexEnabled}
+          onChange={(v) => updateSettings({ titleIndexEnabled: v })}
+        />
+      </div>
+      {titleIndexEnabled && size !== null && size > 0 && (
+        <button
+          type="button"
+          className="btn-ghost btn-sm shrink-0"
+          onClick={() => {
+            void clearTitleIndex().then(() => setSize(0));
+          }}
+        >
+          清空
+        </button>
+      )}
+    </div>
   );
 }
 

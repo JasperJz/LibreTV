@@ -2,7 +2,8 @@
 
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
-import type { QualityEntry, SourceConfig, LiveSourceConfig, SourceSearchOutcome } from './types';
+import type { HomeRowSetting, QualityEntry, SourceConfig, LiveSourceConfig, SourceSearchOutcome } from './types';
+import { normalizeHomeRows } from './home-rows';
 import { normalizeDoubanCategories, type DoubanCategory } from './douban-categories';
 import { migrateSkipMarks, type SkipMark, type SkipSegment } from './skip-marks';
 import { isQualityEntryFresh, mergeQualityEntries, qualityKey } from './quality';
@@ -53,6 +54,14 @@ export interface AppSettings {
   /** 用户是否在设置中主动选择过封面图加载方式；为 false 时部署者的 DEFAULT_IMAGE_MODE 默认值可生效 */
   imageProxyModeTouched: boolean;
   customImageProxy: string;
+  /** 首页「自家源」推荐行：顺序与开关（键见 home-rows.ts 的 HOME_ROW_DEFS） */
+  homeRows: HomeRowSetting[];
+  /** 首页「猜你喜欢」行：按本机观看口味从自家源推荐 */
+  forYouEnabled: boolean;
+  /** 模糊搜索：多变体查询 + 本机片名索引的相近结果 */
+  fuzzySearchEnabled: boolean;
+  /** 是否把浏览过的片名写入本机索引（IndexedDB，仅存于本机浏览器） */
+  titleIndexEnabled: boolean;
 }
 
 /** 一次订阅同步导入的数量（点播 / 直播），用于列表内展示同步结果 */
@@ -369,6 +378,10 @@ export const useAppStore = create<AppState>()(
       imageProxyMode: 'direct',
       imageProxyModeTouched: false,
       customImageProxy: '',
+      homeRows: normalizeHomeRows(null),
+      forYouEnabled: true,
+      fuzzySearchEnabled: true,
+      titleIndexEnabled: true,
 
       addCustomApi: (api) => {
         const list = get().customAPIs;
@@ -879,8 +892,9 @@ export const useAppStore = create<AppState>()(
       // v8：订阅新增 refreshDays / failStreak——两者都缺省即「纯手动 + 无失败记录」，
       //     与旧行为完全一致，因此无需改写存量数据，仅借版本号让 migrate 跑一遍。
       // v9：首页推荐新增自定义栏目列表；老快照补空数组，继续使用内置分类。
+      // v10：片库 / 首页自家源推荐行 / 模糊搜索——老快照补默认值。
       // 此前未声明 version 的存量数据会被视为 v0 并走 migrate 补齐。
-      version: 9,
+      version: 10,
       migrate: (persisted, version) => {
         const state = { ...((persisted ?? {}) as Partial<AppState>) };
         if (!Array.isArray(state.liveRecent)) state.liveRecent = [];
@@ -938,6 +952,12 @@ export const useAppStore = create<AppState>()(
         if (version < 9) {
           state.doubanCategories = normalizeDoubanCategories(state.doubanCategories);
         }
+        if (version < 10) {
+          state.homeRows = normalizeHomeRows(state.homeRows);
+          if (typeof state.forYouEnabled !== 'boolean') state.forYouEnabled = true;
+          if (typeof state.fuzzySearchEnabled !== 'boolean') state.fuzzySearchEnabled = true;
+          if (typeof state.titleIndexEnabled !== 'boolean') state.titleIndexEnabled = true;
+        }
         return state as AppState;
       },
       // envSources 由服务端每次下发，不进 localStorage；
@@ -969,6 +989,10 @@ export const useAppStore = create<AppState>()(
         imageProxyMode: s.imageProxyMode,
         imageProxyModeTouched: s.imageProxyModeTouched,
         customImageProxy: s.customImageProxy,
+        homeRows: s.homeRows,
+        forYouEnabled: s.forYouEnabled,
+        fuzzySearchEnabled: s.fuzzySearchEnabled,
+        titleIndexEnabled: s.titleIndexEnabled,
       }),
       // 同步 storage 会在模块加载时立即 rehydrate（早于 React hydration），
       // 一旦首屏渲染依赖持久化状态就会与 SSR 输出不一致。

@@ -11,6 +11,7 @@ import { useAppStore, resolveSource } from '@/lib/store';
 import { useToast } from './toast';
 import { cn } from '@/lib/utils';
 import { addSearchHistory } from '@/lib/db';
+import { recordTaste } from '@/lib/taste';
 import { copyToClipboard } from '@/lib/clipboard';
 import { EmptyState, ErrorState, LoadingState } from './states';
 import { useFocusTrap } from './use-focus-trap';
@@ -96,6 +97,14 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
   const play = (index: number) => {
     if (!detail || !detail.episodes[index]) return;
     addSearchHistory(item.name).catch(() => {});
+    // 真正开始看才记口味（只存本机），首页「猜你喜欢」据此挑分类
+    if (store.forYouEnabled) {
+      try {
+        recordTaste({ title: item.name, typeName: info?.typeName ?? item.typeName, classTags: item.classTags });
+      } catch {
+        /* localStorage 不可用时静默忽略 */
+      }
+    }
     router.push(
       buildWatchUrl({
         sourceKey: item.sourceKey,

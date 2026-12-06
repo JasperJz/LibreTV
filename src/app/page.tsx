@@ -7,19 +7,24 @@ import { Header } from '@/components/header';
 import { RecommendSection } from '@/components/douban-section';
 import { DetailModal } from '@/components/detail-modal';
 import { AggregatedCard, aggregateResults } from '@/components/video-card';
-import { useAppStore, resolveSource, isInDisabledSubscription, isSourceDisabled } from '@/lib/store';
+import { SourceRails, indexItemsForSearch } from '@/components/home-rails';
+import { useAppStore, isInDisabledSubscription, isSourceDisabled } from '@/lib/store';
 import { api } from '@/lib/client-api';
+import { searchTitleIndex } from '@/lib/title-index';
+import { normalizeTitle } from '@/lib/cms-parser';
 import type { SearchResultItem, SourceSearchOutcome } from '@/lib/types';
 import { SearchHistoryDropdown, useSearchHistory } from '@/components/search-history';
-import { cn, formatDisableTtl, validateSourceUrl } from '@/lib/utils';
+import { cn, formatDisableTtl } from '@/lib/utils';
+import { useQuerySources } from '@/components/use-query-sources';
 import { useToast } from '@/components/toast';
 import { EmptyState } from '@/components/states';
 import { Icon } from '@/components/icon';
 import { SiteFooter } from '@/components/site-footer';
 
 /**
- * 首页：搜索（URL ?s= 驱动，可后退/分享）+ 豆瓣推荐。
- * 搜索状态由 React Query 管理，失败源在结果区顶部以非阻塞方式展示。
+ * 首页：搜索（URL ?s= 驱动，可后退/分享）+ 自家源推荐行 + 豆瓣推荐。
+ * 搜索状态由 React Query 管理，失败源在结果区顶部以非阻塞方式展示；
+ * 搜索结果会写进本机片名索引，搜不到时用索引补一组「相近片名」。
  */
 /** 搜索结果分批渲染的批大小：一次挂载上千张卡片会明显掉帧 */
 const RESULT_PAGE_SIZE = 60;
@@ -37,14 +42,12 @@ function HomeContent() {
   const router = useRouter();
   const { toast } = useToast();
   const urlQuery = searchParams.get('s') || '';
-  // 精确订阅所需字段（对齐 live 页的做法）：搜索流式期间逐源写健康度、
-  // 打开设置抽屉/历史面板等无关 store 变化，都不应触发首页整树重渲染
-  const customAPIs = useAppStore((s) => s.customAPIs);
-  const envSources = useAppStore((s) => s.envSources);
   const selectedKeys = useAppStore((s) => s.selectedKeys);
-  const yellowFilter = useAppStore((s) => s.yellowFilter);
   const sourceHealth = useAppStore((s) => s.sourceHealth);
   const subscriptions = useAppStore((s) => s.subscriptions);
+  const { querySources, querySourceSignature, yellowFilter, sourceName, hasAnySource } = useQuerySources();
+  const fuzzySearchEnabled = useAppStore((s) => s.fuzzySearchEnabled);
+  const titleIndexEnabled = useAppStore((s) => s.titleIndexEnabled);
   const [input, setInput] = useState(urlQuery);
   const [detailItem, setDetailItem] = useState<SearchResultItem | null>(null);
   /** 流式搜索中已结算的源（data 就绪前用于增量渲染） */
@@ -56,35 +59,6 @@ function HomeContent() {
     if (urlQuery) setInput(urlQuery);
   }, [urlQuery]);
 
-  // 源名回显：失败/停用提示里显示友好名称而非裸 key
-  const sourceName = (key: string) =>
-    customAPIs.find((a) => a.key === key)?.name ??
-    envSources.find((a) => a.key === key)?.name ??
-    key;
-
-  /**
-   * 本次搜索「配置层面」实际参与的源：去重复、校验 URL、排除停用订阅。
-   * 刻意不按 sourceHealth 过滤——健康度会在流式搜索中被 onSource 实时改写，
-   * 若把它放进 queryKey / 分母，会出现 5/4 的进度、结果区被 NoSourceGuide 顶掉，
-   * 甚至触发 React Query 在搜索中途 refetch。健康度只在 queryFn 发起时取一次快照。
-   */
-  const querySources = useMemo(() => {
-    const seen = new Set<string>();
-    return selectedKeys
-      .map((key) => resolveSource({ customAPIs, envSources }, key))
-      .filter((s): s is NonNullable<typeof s> => {
-        if (!s || !validateSourceUrl(s.url) || seen.has(s.key)) return false;
-        seen.add(s.key);
-        return true;
-      })
-      // 所属订阅被整体停用的源同样跳过（无损：各源勾选状态保留，重新启用即恢复）
-      .filter((s) => !isInDisabledSubscription({ subscriptions }, s.key));
-  }, [customAPIs, envSources, selectedKeys, subscriptions]);
-  // 源地址 / 订阅启停 / 勾选集合变化时缓存必须失效；健康度变化不进 key。
-  const querySourceSignature = useMemo(
-    () => querySources.map((s) => `${s.key}:${s.url}`).join('|'),
-    [querySources]
-  );
   const disabledSources = useMemo(
     () => selectedKeys.filter((key) => isSourceDisabled({ sourceHealth }, key)),
     [selectedKeys, sourceHealth]
@@ -99,7 +73,8 @@ function HomeContent() {
   );
 
   const searchQuery = useQuery({
-    queryKey: ['search', urlQuery, querySourceSignature, yellowFilter],
+    // 模糊搜索开关进 key：切换后重新搜索，而不是沿用旧开关的结果
+    queryKey: ['search', urlQuery, querySourceSignature, yellowFilter, fuzzySearchEnabled],
     // 与 runSearch 的截断规则保持一致：顶栏搜索 / 手动构造长链接不会绕过上限
     queryFn: ({ signal }) => {
       setStreamedOutcomes([]);
@@ -111,6 +86,7 @@ function HomeContent() {
       if (sources.length === 0) return { list: [], failures: [] };
       return api.search(urlQuery.slice(0, 100), sources, yellowFilter, {
         signal,
+        fuzzy: fuzzySearchEnabled,
         // 逐源结算即更新：结果边搜边渲染，同时滚动健康度
         onSource: (outcome) => {
           setStreamedOutcomes((prev) => [...prev, outcome]);
@@ -171,6 +147,32 @@ function HomeContent() {
       .map((o) => ({ sourceKey: o.sourceKey, error: o.error || '请求失败', timedOut: o.timedOut }));
   // 跨源同名聚合：同名影片合并为一张卡片，展开后可选择具体来源
   const groups = useMemo(() => aggregateResults(list), [list]);
+
+  // 搜索结果顺手写进本机片名索引（只索引最终聚合结果，流式中间态不写）
+  const resultList = searchQuery.data?.list;
+  useEffect(() => {
+    if (resultList && resultList.length > 0) indexItemsForSearch(resultList);
+  }, [resultList]);
+
+  // 本机片名索引里的相近片名：源搜不到 / 拼错时兜底；去掉主结果里已有的
+  const localQuery = useQuery({
+    queryKey: ['title-index', urlQuery],
+    queryFn: () => searchTitleIndex(urlQuery),
+    enabled: Boolean(urlQuery) && titleIndexEnabled,
+    staleTime: 60_000,
+  });
+  const localOnly = useMemo(() => {
+    if (!titleIndexEnabled || isSearching) return [];
+    const known = new Set(list.map((i) => normalizeTitle(i.name)));
+    const seen = new Set<string>();
+    return (localQuery.data ?? []).filter((item) => {
+      const key = normalizeTitle(item.name);
+      if (!key || known.has(key) || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [localQuery.data, list, isSearching, titleIndexEnabled]);
+  const localGroups = useMemo(() => aggregateResults(localOnly).slice(0, 12), [localOnly]);
 
   // 分批渲染：新一次搜索（groups 变化）时重置回首批
   const [visibleCount, setVisibleCount] = useState(RESULT_PAGE_SIZE);
@@ -341,7 +343,7 @@ function HomeContent() {
             )}
 
             {querySources.length === 0 ? (
-              <NoSourceGuide hasSources={customAPIs.length > 0 || envSources.length > 0} />
+              <NoSourceGuide hasSources={hasAnySource} />
             ) : list.length > 0 ? (
               <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
@@ -367,25 +369,48 @@ function HomeContent() {
               </>
             ) : isSearching ? (
               <ResultsSkeleton />
-            ) : (
+            ) : localGroups.length === 0 ? (
               <EmptyState
                 icon="search"
                 title="没有找到匹配的结果"
                 description="请尝试其他关键词或更换点播源"
                 className="!py-16"
               />
+            ) : null}
+
+            {/* 相近片名：来自本机索引（搜索结果 / 片库 / 首页推荐行都会写进去），点开照常按源取详情 */}
+            {!isSearching && localGroups.length > 0 && (
+              <section aria-label="相近片名" className="mt-6">
+                <h3 className="text-sm text-muted mb-3">
+                  {list.length === 0 ? '没有精确命中，本机片名索引里有' : '还有'} {localGroups.length} 部相近影片
+                  <span className="text-faint">（来自你浏览过的内容）</span>
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
+                  {localGroups.map((group) => (
+                    <AggregatedCard
+                      key={group.key}
+                      group={group}
+                      sources={querySources}
+                      onOpen={(item) => setDetailItem(item)}
+                    />
+                  ))}
+                </div>
+              </section>
             )}
           </section>
         )}
 
-        {/* 首页推荐（有搜索时隐藏） */}
+        {/* 首页推荐（有搜索时隐藏）：先是自家源的分类推荐行，再是豆瓣/新番/热门榜 */}
         {!urlQuery && (
-          <RecommendSection
+          <>
+            <SourceRails onOpen={(item) => setDetailItem(item)} />
+            <RecommendSection
             onPick={(title) => {
               setInput(title);
               runSearch(title);
             }}
           />
+          </>
         )}
       </main>
 

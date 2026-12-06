@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
-import { cmsRequestHeaders, filterAdultResults, filterRelevantResults, normalizeTitle, parseSearchList } from '@/lib/cms-parser';
+import { cmsRequestHeaders, filterAdultResults, parseSearchList } from '@/lib/cms-parser';
+import { analyzeQuery, rankResults } from '@/lib/fuzzy-search';
 import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
 import { checkUpstreamAllowed } from '@/lib/ssrf';
-import type { SearchResponse, SearchStreamEvent, SourceConfig, SourceSearchOutcome } from '@/lib/types';
+import type { SearchResponse, SearchResultItem, SearchStreamEvent, SourceConfig, SourceSearchOutcome } from '@/lib/types';
 
 export const runtime = 'nodejs';
 
@@ -11,15 +12,17 @@ interface SearchBody {
   wd: string;
   sources: SourceConfig[];
   filterAdult?: boolean;
+  /** 关闭模糊搜索（false 时只查原始关键词，不做变体展开与相关度排序以外的处理） */
+  fuzzy?: boolean;
 }
 
 /** 搜索结果短缓存：同一关键词 + 同一组源在 TTL 内直接返回（播放页返回搜索页等场景） */
 const SEARCH_CACHE_TTL = 60 * 1000;
 
-/** 缓存键：wd + 成人过滤 + 排序后的源地址集合（直接用完整字符串，避免哈希碰撞串缓存） */
-function searchCacheKey(wd: string, sources: SourceConfig[], filterAdult: boolean): string {
+/** 缓存键：wd + 成人过滤 + 是否模糊 + 排序后的源地址集合（直接用完整字符串，避免哈希碰撞串缓存） */
+function searchCacheKey(wd: string, sources: SourceConfig[], filterAdult: boolean, fuzzy: boolean): string {
   const urls = sources.map((s) => s.url.replace(/\/+$/, '')).sort().join('|');
-  return `search:${wd}\n${filterAdult ? 1 : 0}\n${urls}`;
+  return `search:${wd}\n${filterAdult ? 1 : 0}\n${fuzzy ? 1 : 0}\n${urls}`;
 }
 
 /**
@@ -55,8 +58,11 @@ function isTimeoutError(err: unknown): boolean {
  * 每个源先取第一页并读取 pagecount，再并行抓取后续页（上限 SEARCH_MAX_PAGES），
  * 整源受 SEARCH_SOURCE_TIMEOUT_MS 总死线约束。
  * 旧版在浏览器里打满 N 个请求（暴露用户 IP、无法缓存、超时失控），现全部上移。
+ *
+ * 模糊搜索：除原始关键词外，还并发查询等价变体（去季名、去括号附注、去空格、繁→简），
+ * 变体只取第一页，与主查询共用死线；结果在 aggregateOutcomes 里统一打分排序。
  */
-async function searchSource(source: SourceConfig, wd: string): Promise<SourceSearchOutcome> {
+async function searchSource(source: SourceConfig, wd: string, variants: string[]): Promise<SourceSearchOutcome> {
   const start = Date.now();
   const finish = (outcome: Omit<SourceSearchOutcome, 'ms'>): SourceSearchOutcome => ({
     ...outcome,
@@ -91,8 +97,8 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
   });
 
   const base = source.url.replace(/\/+$/, '');
-  const fetchPage = async (page: number) => {
-    const api = `${base}?ac=videolist&wd=${encodeURIComponent(wd)}&pg=${page}`;
+  const fetchPage = async (page: number, keyword = wd) => {
+    const api = `${base}?ac=videolist&wd=${encodeURIComponent(keyword)}&pg=${page}`;
     const res = await fetchUpstream(api, {
       timeoutMs: 8000,
       headers: cmsRequestHeaders(),
@@ -108,17 +114,33 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
     // 源站真实总页数与配置上限取较小者；pagecount 缺失或非法时视为 1 页
     const rawPageCount = parseInt(String((first as { pagecount?: unknown }).pagecount ?? '1'), 10);
     const pageCount = Math.min(Number.isFinite(rawPageCount) ? Math.max(1, rawPageCount) : 1, SEARCH_MAX_PAGES);
+    // 后续页与变体查询并行，都只在该源死线内进行；任一失败只丢弃该部分
+    const extraJobs: Promise<ReturnType<typeof parseSearchList>>[] = [];
     if (pageCount > 1) {
-      const extraPages = await Promise.all(
-        Array.from({ length: pageCount - 1 }, (_, i) => i + 2).map(async (page) => {
-          try {
-            return parseSearchList(await fetchPage(page), source);
-          } catch {
-            return [];
-          }
-        })
+      for (let page = 2; page <= pageCount; page += 1) {
+        extraJobs.push(
+          fetchPage(page)
+            .then((data) => parseSearchList(data, source))
+            .catch(() => [])
+        );
+      }
+    }
+    for (const variant of variants.slice(1)) {
+      extraJobs.push(
+        fetchPage(1, variant)
+          .then((data) => parseSearchList(data, source))
+          .catch(() => [])
       );
-      list.push(...extraPages.flat());
+    }
+    if (extraJobs.length > 0) {
+      const seen = new Set(list.map((item) => item.vodId));
+      for (const extra of await Promise.all(extraJobs)) {
+        for (const item of extra) {
+          if (seen.has(item.vodId)) continue;
+          seen.add(item.vodId);
+          list.push(item);
+        }
+      }
     }
     return { sourceKey: source.key, ok: true, list };
   };
@@ -161,19 +183,14 @@ function aggregateOutcomes(outcomes: SourceSearchOutcome[], wd: string, filterAd
   });
 
   list = filterAdultResults(list, filterAdult);
-  // 部分源站做分词/OR 模糊搜索（搜「摔跤吧！爸爸」返回一堆「爸爸XXX」），按关键词过滤
-  list = filterRelevantResults(list, wd);
-
-  // 精确命中（忽略标点差异）排在最前，其余按名称（与旧版一致），名称相同按源名
-  const exact = normalizeTitle(wd);
+  // 部分源站做分词/OR 模糊搜索（搜「摔跤吧！爸爸」返回一堆「爸爸XXX」）：
+  // 先按名称排好，再用统一打分器过滤无关结果并按相关度稳定排序（同分保持名称顺序）
   list.sort((a, b) => {
-    const aExact = normalizeTitle(a.name || '') === exact ? 0 : 1;
-    const bExact = normalizeTitle(b.name || '') === exact ? 0 : 1;
-    if (aExact !== bExact) return aExact - bExact;
     const nameCompare = (a.name || '').localeCompare(b.name || '', 'zh-Hans-CN');
     if (nameCompare !== 0) return nameCompare;
     return (a.sourceName || '').localeCompare(b.sourceName || '', 'zh-Hans-CN');
   });
+  list = rankResults(list, wd) as SearchResultItem[];
 
   const failures = outcomes
     .filter((o) => !o.ok)
@@ -208,8 +225,9 @@ export async function POST(req: Request) {
   }
   const sources = body.sources.slice(0, 50);
   const filterAdult = body.filterAdult !== false;
+  const variants = body.fuzzy === false ? [wd] : analyzeQuery(wd).variants;
 
-  const cacheKey = searchCacheKey(wd, sources, filterAdult);
+  const cacheKey = searchCacheKey(wd, sources, filterAdult, variants.length > 0 && body.fuzzy !== false);
   const cached = getCache<SearchResponse>(cacheKey);
   if (cached) {
     // 流式模式下缓存命中也要走 done 事件，客户端解析逻辑保持单一
@@ -224,7 +242,7 @@ export async function POST(req: Request) {
 
   const isStream = new URL(req.url).searchParams.get('stream') === '1';
   if (!isStream) {
-    const outcomes = await Promise.all(sources.map((source) => searchSource(source, wd)));
+    const outcomes = await Promise.all(sources.map((source) => searchSource(source, wd, variants)));
     const payload = aggregateOutcomes(outcomes, wd, filterAdult);
     setCache(cacheKey, payload, SEARCH_CACHE_TTL);
     return NextResponse.json(payload);
@@ -247,7 +265,7 @@ export async function POST(req: Request) {
       const outcomes: SourceSearchOutcome[] = new Array(sources.length);
       await Promise.all(
         sources.map(async (source, i) => {
-          const outcome = await searchSource(source, wd);
+          const outcome = await searchSource(source, wd, variants);
           outcomes[i] = outcome;
           // 中间结果与最终结果共用去重和过滤规则，避免无关/成人条目短暂出现在页面上。
           const { list } = aggregateOutcomes([outcome], wd, filterAdult);

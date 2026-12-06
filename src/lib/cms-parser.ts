@@ -42,8 +42,39 @@ export function parseSearchList(
       remarks: typeof vod.vod_remarks === 'string' ? vod.vod_remarks : undefined,
       sourceUrl: source.url,
       isAdult: source.isAdult,
+      // 模糊搜索 / 片库筛选用：拼音检索名、类型标签、更新时间
+      enName: typeof vod.vod_en === 'string' ? vod.vod_en : undefined,
+      classTags: parseClassTags(vod.vod_class),
+      updatedAt: parseUnixSeconds(vod.vod_time_add) ?? parseVodTime(vod.vod_time),
     };
   });
+}
+
+/** vod_class（"剧情,动作,悬疑"）→ 标签数组；无内容返回 undefined */
+function parseClassTags(value: unknown): string[] | undefined {
+  if (typeof value !== 'string') return undefined;
+  const tags = value
+    .split(/[,，/、|;；]+/u)
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+  const unique = [...new Set(tags)];
+  return unique.length > 0 ? unique : undefined;
+}
+
+function parseUnixSeconds(value: unknown): number | undefined {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  // vod_time_add 是 unix 秒；毫秒级的数值按秒处理会得到遥远的未来，此时按毫秒算
+  return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+}
+
+/** vod_time（"2026-12-06 16:31:20"，源站本地时间）→ unix 秒；按 UTC 解析即可满足「最近更新」排序 */
+function parseVodTime(value: unknown): number | undefined {
+  if (typeof value !== 'string') return undefined;
+  const m = value.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/u);
+  if (!m) return undefined;
+  const ts = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0));
+  return Number.isFinite(ts) ? Math.floor(ts / 1000) : undefined;
 }
 
 /**

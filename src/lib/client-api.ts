@@ -1,6 +1,6 @@
 'use client';
 
-import type { SearchResponse, SearchStreamEvent, SourceSearchOutcome, VideoDetail, DoubanResponse, BangumiCalendarResponse, AuthStatusResponse, SourceConfig, SearchResultItem, LivePlaylistResponse, LiveEpgResponse, SourceListPayload, QualityProbeItem, QualityProbeResult } from './types';
+import type { SearchResponse, SearchStreamEvent, SourceSearchOutcome, VideoDetail, DoubanResponse, BangumiCalendarResponse, AuthStatusResponse, SourceConfig, SearchResultItem, LivePlaylistResponse, LiveEpgResponse, SourceListPayload, QualityProbeItem, QualityProbeResult, LibraryCategoriesResponse, LibraryResponse, RecommendResponse, HomeRowKey } from './types';
 
 /**
  * 客户端 API 封装。401 时触发全局事件打开登录框，
@@ -126,7 +126,7 @@ export const api = {
     wd: string,
     sources: SourceConfig[],
     filterAdult: boolean,
-    opts?: { signal?: AbortSignal; onSource?: (outcome: SourceSearchOutcome) => void }
+    opts?: { signal?: AbortSignal; onSource?: (outcome: SourceSearchOutcome) => void; fuzzy?: boolean }
   ): Promise<SearchResponse> => {
     const signal = opts?.signal;
     const onSource = opts?.onSource;
@@ -134,12 +134,47 @@ export const api = {
       return request<SearchResponse>('/api/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ wd, sources, filterAdult }),
+        body: JSON.stringify({ wd, sources, filterAdult, fuzzy: opts?.fuzzy }),
         signal,
       });
     }
-    return searchStream(wd, sources, filterAdult, onSource, signal);
+    return searchStream(wd, sources, filterAdult, onSource, signal, opts?.fuzzy);
   },
+
+  /** 片库目录：分组 → 叶子分类 → 各源 type_id（服务端跨源按分类名合并，缓存 10 分钟） */
+  libraryCategories: (sources: SourceConfig[], filterAdult: boolean, signal?: AbortSignal) =>
+    request<LibraryCategoriesResponse>('/api/library/categories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sources, filterAdult }),
+      signal,
+    }),
+
+  /** 片库分页：按叶子分类（或最近更新）+ 页码；可限定单源 */
+  library: (
+    params: { sources: SourceConfig[]; filterAdult: boolean; leaf?: string; recent?: boolean; page: number; sourceKey?: string },
+    signal?: AbortSignal
+  ) =>
+    request<LibraryResponse>('/api/library', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+      signal,
+    }),
+
+  /** 首页「自家源」推荐行：一次请求若干行（每行每源一次上游请求，按行懒加载） */
+  recommend: (
+    rows: { key: HomeRowKey | 'custom'; leaf?: string }[],
+    sources: SourceConfig[],
+    filterAdult: boolean,
+    signal?: AbortSignal
+  ) =>
+    request<RecommendResponse>('/api/recommend', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rows, sources, filterAdult }),
+      signal,
+    }),
 
   detail: (id: string, source: SourceConfig, signal?: AbortSignal) => {
     const sp = new URLSearchParams({ id, source: JSON.stringify(source) });
@@ -326,12 +361,13 @@ async function searchStream(
   sources: SourceConfig[],
   filterAdult: boolean,
   onSource: (outcome: SourceSearchOutcome) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  fuzzy?: boolean
 ): Promise<SearchResponse> {
   const res = await fetch('/api/search?stream=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ wd, sources, filterAdult }),
+    body: JSON.stringify({ wd, sources, filterAdult, fuzzy }),
     signal,
   });
     throwForAuthStatus(res);
