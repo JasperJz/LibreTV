@@ -249,4 +249,23 @@ describe('POST /api/library', () => {
     });
     expect((await POST(req)).status).toBe(401);
   });
+
+  it('分类树还没缓存时（副本刚起 / 缓存被清），先补齐各源分类树，再只从有该分类的源里取', async () => {
+    // c 源的分类树里没有「动作片」→ 不应请求它的列表
+    const onlyVariety = [{ type_id: 3, type_pid: 0, type_name: '综艺片' }, { type_id: 25, type_pid: 3, type_name: '大陆综艺' }];
+    const fetchMock = mockUpstream((url) => {
+      if (url.searchParams.get('ac') === 'list') {
+        return new Response(JSON.stringify({ code: 1, class: url.hostname.startsWith('cold-c') ? onlyVariety : CLASSES_LZI }));
+      }
+      return new Response(page([vod(1, `片-${url.hostname.split('.')[0]}`)], 1));
+    });
+    const sources = [...srcs('cold'), { key: 'other', name: '别的', url: 'https://cold-c.example.com/api.php' }];
+    const res = await POST(makeRequest({ sources, filterAdult: true, leaf: '动作片', page: 1 }));
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as LibraryResponse;
+    expect(data.items.map((i) => i.sourceKey)).toEqual(['lzi', 'bfzy']); // 源站只有 1 页，第 2 页重复条目被去重
+    const lists = fetchMock.mock.calls.map((c) => new URL(String(c[0]))).filter((u) => u.searchParams.get('ac') === 'videolist');
+    expect(lists.every((u) => !u.hostname.startsWith('cold-c'))).toBe(true);
+    expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes('ac=list'))).toHaveLength(3);
+  });
 });

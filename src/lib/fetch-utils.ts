@@ -211,14 +211,21 @@ export function getCache<T>(key: string): T | undefined {
   return entry.value as T;
 }
 
+const MAX_CACHE_ENTRIES = 1000;
+
 export function setCache(key: string, value: unknown, ttlMs: number): void {
-  if (cache.size > 500) {
-    // 简单防膨胀：超限时清掉最早过期的条目
+  if (cache.size > MAX_CACHE_ENTRIES) {
+    // 防膨胀：先清掉已过期的；还超限就淘汰最早写入的（Map 按插入序），不再整体清空——
+    // 整体清空会把长 TTL 的条目（比如分类树）一起抹掉
     const now = Date.now();
     for (const [k, v] of cache) {
       if (now > v.expiresAt) cache.delete(k);
     }
-    if (cache.size > 500) cache.clear();
+    while (cache.size > MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next();
+      if (oldest.done) break;
+      cache.delete(oldest.value);
+    }
   }
   cache.set(key, { value, expiresAt: Date.now() + ttlMs });
 }

@@ -65,7 +65,25 @@ export async function POST(req: Request) {
   const selected = body.sourceKey ? allSources.filter((s) => s.key === body.sourceKey).slice(0, 1) : allSources;
   // 分类树都已缓存时（页面先调过 /api/library/categories），只在没有该分类的源里轮换——
   // 否则一批 6 个源可能只有两三个真能出内容，凑不够一批
-  const pool = leaf ? filterSourcesWithLeaf(selected, leaf) : selected;
+  let pool = selected;
+  const treeFailures: LibraryResponse['failures'] = [];
+  if (leaf) {
+    // 先确保各源分类树都在缓存里（已缓存的瞬间返回；冷启动时并发补齐，受同一死线约束），
+    // 否则副本刚起来 / 缓存被清时，「只从有该分类的源里取」会静默失效，每批条数掉回去
+    const deadline = createDeadline(DEADLINE_MS);
+    await Promise.all(
+      selected.map(async (source) => {
+        try {
+          await loadSourceCategories(source, deadline.signal);
+        } catch (err) {
+          // 分类树拿不到的源（死站 / 被拦）：这一批直接跳过，只把错误报给前端，不再 wasted 一次列表请求
+          if (!deadline.signal.aborted) treeFailures.push({ sourceKey: source.key, error: errorMessage(err) });
+        }
+      })
+    );
+    deadline.clear();
+    pool = filterSourcesWithLeaf(selected, leaf);
+  }
   const plan = planBatch(pool, page - 1, LIBRARY_SOURCES_PER_BATCH);
   const sources = plan.subset;
   const pagesToFetch = libraryBatchPages(plan.depth, LIBRARY_PAGES_PER_BATCH);
@@ -132,9 +150,10 @@ export async function POST(req: Request) {
       items.length,
       plan.groupCount - exhausted.size
     ),
-    failures: outcomes
-      .filter((o) => o.error !== undefined)
-      .map((o) => ({ sourceKey: o.source.key, error: o.error as string })),
+    failures: [
+      ...treeFailures,
+      ...outcomes.filter((o) => o.error !== undefined).map((o) => ({ sourceKey: o.source.key, error: o.error as string })),
+    ],
   };
   setCache(cacheKey, payload, PAGE_CACHE_TTL);
   return NextResponse.json(payload);

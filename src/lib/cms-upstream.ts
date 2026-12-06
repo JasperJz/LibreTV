@@ -1,6 +1,6 @@
 import { cmsRequestHeaders, parseSearchList } from './cms-parser';
 import { parseCmsCategories } from './cms-library';
-import { fetchUpstream, getCache, setCache } from './fetch-utils';
+import { fetchUpstream } from './fetch-utils';
 import { checkUpstreamAllowed } from './ssrf';
 import type { CmsCategory, SearchResultItem, SourceConfig } from './types';
 
@@ -146,25 +146,48 @@ export async function fetchCmsJson(url: string, signal: AbortSignal): Promise<un
 }
 
 /** 某源的分类树；按源地址缓存，解析为空视为该源没有分类 */
-/** 只看缓存里的分类树（不发请求）：没有缓存 → undefined。用于分批前剔除「没有这个分类」的源 */
+/**
+ * 分类树单独放一个缓存，不走 fetch-utils 的通用缓存：
+ * 通用缓存超过 500 条会整体清空（搜索 / 片库 / 推荐行的结果条目很多），
+ * 分类树一旦被清掉，「只从有该分类的源里取」就会失效，片库每批条数直接掉回去。
+ */
+const CATEGORY_CACHE_MAX = 200;
+const categoryCache = new Map<string, { categories: CmsCategory[]; expiresAt: number }>();
+
+function peekCategoryCache(key: string): CmsCategory[] | undefined {
+  const hit = categoryCache.get(key);
+  if (!hit) return undefined;
+  if (Date.now() > hit.expiresAt) {
+    categoryCache.delete(key);
+    return undefined;
+  }
+  return hit.categories;
+}
+
+function storeCategoryCache(key: string, categories: CmsCategory[], ttlMs: number): void {
+  if (categoryCache.size >= CATEGORY_CACHE_MAX) categoryCache.clear(); // 源再多也远用不满，真满了就重来
+  categoryCache.set(key, { categories, expiresAt: Date.now() + ttlMs });
+}
+
+/** 只看缓存里的分类树（不发请求）：没有缓存 → undefined。 */
 export function peekSourceCategories(source: SourceConfig): CmsCategory[] | undefined {
-  return getCache<CmsCategory[]>(`cms-categories:${source.url}`);
+  return peekCategoryCache(`cms-categories:${source.url}`);
 }
 
 export async function loadSourceCategories(source: SourceConfig, signal: AbortSignal): Promise<CmsCategory[]> {
   const cacheKey = `cms-categories:${source.url}`;
-  const cached = getCache<CmsCategory[]>(cacheKey);
+  const cached = peekCategoryCache(cacheKey);
   if (cached) return cached;
   await ensureSourceAllowed(source);
   const base = source.url.replace(/\/+$/, '');
   try {
     const data = await fetchCmsJson(`${base}?ac=list`, signal);
     const categories = parseCmsCategories(data);
-    if (categories.length > 0) setCache(cacheKey, categories, CATEGORY_CACHE_TTL);
+    if (categories.length > 0) storeCategoryCache(cacheKey, categories, CATEGORY_CACHE_TTL);
     return categories;
   } catch (err) {
     // 死站 / 被拦：短暂记一个空树，让「按缓存剔除没有该分类的源」也能把它算进去；调用方仍收到错误
-    if (!signal.aborted) setCache(cacheKey, [], CATEGORY_FAIL_TTL);
+    if (!signal.aborted) storeCategoryCache(cacheKey, [], CATEGORY_FAIL_TTL);
     throw err;
   }
 }
