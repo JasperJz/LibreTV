@@ -18,8 +18,11 @@ export interface HomeRowDef {
   hint: string;
 }
 
+/** 「最近更新」行的时间窗（小时）；不足一行时用各源默认列表顺序补齐 */
+export const RECENT_HOURS = 72;
+
 export const HOME_ROW_DEFS: HomeRowDef[] = [
-  { key: 'latest', title: '最近更新', leaves: [], hours: 24, hint: '已选采集站 24 小时内新上架的内容' },
+  { key: 'latest', title: '最近更新', leaves: [], hours: RECENT_HOURS, hint: `已选采集站 ${RECENT_HOURS} 小时内新上架的内容` },
   { key: 'action', title: '动作片', leaves: ['动作片'], hint: '源站最新动作片' },
   { key: 'comedy', title: '喜剧片', leaves: ['喜剧片'], hint: '源站最新喜剧片' },
   { key: 'romance', title: '爱情片', leaves: ['爱情片'], hint: '源站最新爱情片' },
@@ -32,12 +35,47 @@ export const HOME_ROW_DEFS: HomeRowDef[] = [
   { key: 'tv-kr', title: '韩国剧', leaves: ['韩国剧'], hint: '源站最新韩国剧' },
   { key: 'tv-jp', title: '日本剧', leaves: ['日本剧'], hint: '源站最新日本剧' },
   { key: 'anime-cn', title: '国产动漫', leaves: ['国产动漫'], hint: '源站最新国产动漫' },
-  { key: 'anime-jp', title: '日韩动漫', leaves: ['日韩动漫'], hint: '源站最新日韩动漫' },
+  { key: 'anime-jp', title: '日韩动漫', leaves: ['日韩动漫', '日本动漫'], hint: '源站最新日韩动漫（部分站叫「日本动漫」）' },
   { key: 'variety', title: '大陆综艺', leaves: ['大陆综艺'], hint: '源站最新大陆综艺' },
+  { key: 'documentary', title: '纪录片', leaves: ['纪录片'], hint: '源站最新纪录片' },
 ];
 
 /** 默认开启的行（顺序即展示顺序）；其余行存在但关闭，用户可在设置里打开 */
-export const DEFAULT_HOME_ROW_KEYS: HomeRowKey[] = ['latest', 'action', 'tv-cn', 'anime-jp', 'variety'];
+export const DEFAULT_HOME_ROW_KEYS: HomeRowKey[] = [
+  'latest',
+  'action',
+  'comedy',
+  'scifi',
+  'tv-cn',
+  'tv-us',
+  'anime-jp',
+  'documentary',
+];
+
+/** 加源前的旧默认（v10 快照）；用户没改过行就整体升到新默认 */
+export const LEGACY_DEFAULT_HOME_ROW_KEYS: HomeRowKey[] = ['latest', 'action', 'tv-cn', 'anime-jp', 'variety'];
+
+/**
+ * 老快照升级：开启的行恰好等于旧默认 → 视为没改过，换成新默认；
+ * 否则只补齐缺失的行（新默认行自动开启）。
+ */
+export function upgradeHomeRows(raw: unknown): HomeRowSetting[] {
+  const rows = normalizeHomeRows(raw);
+  // 新加的默认行在 normalizeHomeRows 里已经按「默认开启」补上了，比较时要先剔除，否则永远对不上老默认
+  const enabled = rows
+    .filter((r) => r.enabled)
+    .map((r) => r.key)
+    .filter((k) => !NEW_DEFAULT_HOME_ROW_KEYS.includes(k));
+  const sameAsLegacy =
+    enabled.length === LEGACY_DEFAULT_HOME_ROW_KEYS.length &&
+    LEGACY_DEFAULT_HOME_ROW_KEYS.every((k) => enabled.includes(k));
+  return sameAsLegacy ? normalizeHomeRows(null) : rows;
+}
+
+/** 这版新加进默认的行（老用户升级时据此判断「没动过默认」） */
+export const NEW_DEFAULT_HOME_ROW_KEYS: HomeRowKey[] = DEFAULT_HOME_ROW_KEYS.filter(
+  (k) => !LEGACY_DEFAULT_HOME_ROW_KEYS.includes(k)
+);
 
 const DEF_BY_KEY = new Map(HOME_ROW_DEFS.map((def) => [def.key, def]));
 

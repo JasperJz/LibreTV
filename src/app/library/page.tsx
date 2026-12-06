@@ -90,7 +90,8 @@ function LibraryContent() {
         sourceKey: src || undefined,
       }, signal),
     getNextPageParam: (last) => (last.hasMore ? last.page + 1 : undefined),
-    enabled: querySources.length > 0,
+    // 按分类取时先等分类目录回来：服务端拿到全部源的分类树后，只在「有这个分类」的源里分批，一批才能凑满
+    enabled: querySources.length > 0 && (recent || catalogQuery.isSuccess || catalogQuery.isError),
     staleTime: 60 * 1000,
   });
   const { hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = libraryQuery;

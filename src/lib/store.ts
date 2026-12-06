@@ -3,7 +3,7 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import type { HomeRowSetting, QualityEntry, SourceConfig, LiveSourceConfig, SourceSearchOutcome } from './types';
-import { normalizeHomeRows } from './home-rows';
+import { normalizeHomeRows, upgradeHomeRows } from './home-rows';
 import { normalizeDoubanCategories, type DoubanCategory } from './douban-categories';
 import { migrateSkipMarks, type SkipMark, type SkipSegment } from './skip-marks';
 import { isQualityEntryFresh, mergeQualityEntries, qualityKey } from './quality';
@@ -894,7 +894,7 @@ export const useAppStore = create<AppState>()(
       // v9：首页推荐新增自定义栏目列表；老快照补空数组，继续使用内置分类。
       // v10：片库 / 首页自家源推荐行 / 模糊搜索——老快照补默认值。
       // 此前未声明 version 的存量数据会被视为 v0 并走 migrate 补齐。
-      version: 10,
+      version: 11,
       migrate: (persisted, version) => {
         const state = { ...((persisted ?? {}) as Partial<AppState>) };
         if (!Array.isArray(state.liveRecent)) state.liveRecent = [];
@@ -957,6 +957,10 @@ export const useAppStore = create<AppState>()(
           if (typeof state.forYouEnabled !== 'boolean') state.forYouEnabled = true;
           if (typeof state.fuzzySearchEnabled !== 'boolean') state.fuzzySearchEnabled = true;
           if (typeof state.titleIndexEnabled !== 'boolean') state.titleIndexEnabled = true;
+        }
+        if (version < 11) {
+          // 加源后默认行从 5 行扩到 8 行：没改过行的老快照整体升到新默认，改过的只补缺失行
+          state.homeRows = upgradeHomeRows(state.homeRows);
         }
         return state as AppState;
       },

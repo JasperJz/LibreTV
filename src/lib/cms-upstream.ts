@@ -14,6 +14,96 @@ import type { CmsCategory, SearchResultItem, SourceConfig } from './types';
 export const UPSTREAM_TIMEOUT_MS = 6000;
 const CATEGORY_CACHE_TTL = 10 * 60 * 1000;
 
+/**
+ * 上游并发闸：源多（20+）时一次首页 / 片库 / 搜索会同时打出几十个请求，
+ * Container App 只有 0.5 CPU / 1 GiB，全部同时发出会把响应与内存一起拖垮。
+ * 超出上限的请求排队等槽位；排队期间死线照常计时，所以慢源不会拖慢整体。
+ * 上限可用环境变量 LIBRETV_UPSTREAM_CONCURRENCY 覆盖（2–64）。
+ */
+export const DEFAULT_MAX_UPSTREAM_CONCURRENCY = 12;
+
+export class UpstreamSemaphore {
+  private active = 0;
+  private queue: Array<() => void> = [];
+
+  constructor(private readonly limit: number) {
+    if (!Number.isFinite(limit) || limit < 1) this.limit = 1;
+  }
+
+  get limitValue(): number {
+    return this.limit;
+  }
+
+  get activeCount(): number {
+    return this.active;
+  }
+
+  get pendingCount(): number {
+    return this.queue.length;
+  }
+
+  /** 占一个槽位执行 task；signal 已中止或在排队中中止则立即以中止原因拒绝 */
+  run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.acquire(signal).then(() => {
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        const next = this.queue.shift();
+        if (next) next(); // 槽位直接移交排队者（active 不变）
+        else this.active--;
+      };
+      // 用 async 包一层：task 同步抛错也算占用后释放，不会漏槽
+      return (async () => task())().finally(release);
+    });
+  }
+
+  /** 拿到槽位即 resolve；快速路径同步计数，避免并发调用同时越过上限 */
+  private acquire(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(abortReason(signal));
+    if (this.active < this.limit) {
+      this.active++;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = this.queue.indexOf(waiter);
+        if (idx >= 0) this.queue.splice(idx, 1);
+        reject(abortReason(signal));
+      };
+      const waiter = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      this.queue.push(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+}
+
+function abortReason(signal?: AbortSignal): unknown {
+  return signal?.reason ?? new DOMException('请求已取消', 'AbortError');
+}
+
+function envConcurrency(): number {
+  const raw = parseInt(process.env.LIBRETV_UPSTREAM_CONCURRENCY ?? '', 10);
+  if (!Number.isFinite(raw)) return DEFAULT_MAX_UPSTREAM_CONCURRENCY;
+  return Math.min(64, Math.max(2, raw));
+}
+
+let shared: UpstreamSemaphore | undefined;
+
+/** 进程级共享闸（首次使用时按环境变量取上限） */
+export function upstreamSemaphore(): UpstreamSemaphore {
+  if (!shared) shared = new UpstreamSemaphore(envConcurrency());
+  return shared;
+}
+
+/** 包一层并发闸 + 死线：供 search / source test 等不走 fetchCmsJson 的上游请求使用 */
+export async function withUpstreamSlot<T>(signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
+  return upstreamSemaphore().run(task, signal);
+}
+
 export interface CmsListPage {
   list?: unknown;
   page?: number;
@@ -35,27 +125,51 @@ export async function ensureSourceAllowed(source: SourceConfig): Promise<void> {
 }
 
 export async function fetchCmsJson(url: string, signal: AbortSignal): Promise<unknown> {
-  const res = await fetchUpstream(url, {
-    timeoutMs: UPSTREAM_TIMEOUT_MS,
-    headers: cmsRequestHeaders(),
-    signal,
+  return withUpstreamSlot(signal, async () => {
+    const res = await fetchUpstream(url, {
+      timeoutMs: UPSTREAM_TIMEOUT_MS,
+      headers: cmsRequestHeaders(),
+      signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      // 域名被停放 / 源站改版时返回的是网页，给出能直接看懂的原因而不是 "Unexpected token '<'"
+      const head = text.trimStart().slice(0, 200);
+      if (head.startsWith('<')) throw new Error('站点返回了网页而不是数据接口（可能已停用或被拦截）');
+      if (head === '') throw new Error('站点返回了空内容');
+      throw new Error('站点返回的内容不是 JSON');
+    }
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
 }
 
 /** 某源的分类树；按源地址缓存，解析为空视为该源没有分类 */
+/** 只看缓存里的分类树（不发请求）：没有缓存 → undefined。用于分批前剔除「没有这个分类」的源 */
+export function peekSourceCategories(source: SourceConfig): CmsCategory[] | undefined {
+  return getCache<CmsCategory[]>(`cms-categories:${source.url}`);
+}
+
 export async function loadSourceCategories(source: SourceConfig, signal: AbortSignal): Promise<CmsCategory[]> {
   const cacheKey = `cms-categories:${source.url}`;
   const cached = getCache<CmsCategory[]>(cacheKey);
   if (cached) return cached;
   await ensureSourceAllowed(source);
   const base = source.url.replace(/\/+$/, '');
-  const data = await fetchCmsJson(`${base}?ac=list`, signal);
-  const categories = parseCmsCategories(data);
-  if (categories.length > 0) setCache(cacheKey, categories, CATEGORY_CACHE_TTL);
-  return categories;
+  try {
+    const data = await fetchCmsJson(`${base}?ac=list`, signal);
+    const categories = parseCmsCategories(data);
+    if (categories.length > 0) setCache(cacheKey, categories, CATEGORY_CACHE_TTL);
+    return categories;
+  } catch (err) {
+    // 死站 / 被拦：短暂记一个空树，让「按缓存剔除没有该分类的源」也能把它算进去；调用方仍收到错误
+    if (!signal.aborted) setCache(cacheKey, [], CATEGORY_FAIL_TTL);
+    throw err;
+  }
 }
+
+const CATEGORY_FAIL_TTL = 120_000;
 
 export interface VodPage {
   items: SearchResultItem[];

@@ -6,7 +6,7 @@ import type { LibraryCategoriesResponse, LibraryResponse, SourceConfig } from '@
 
 /**
  * 片库接口单测：分类目录跨源合并（按分类名对齐、type_id 各不相同）、
- * 最近更新按 h=24 取、叶子分类按各源 type_id 取、翻页 hasMore、失败源降级。
+ * 最近更新按 h=72 取、叶子分类按各源 type_id 每批取 2 页、源多时按批轮换、翻页 hasMore、失败源降级。
  * 上游一律 mock fetch，无真实网络。
  */
 
@@ -148,36 +148,67 @@ describe('POST /api/library', () => {
       }
       if (url.hostname.startsWith('leaf-a')) {
         expect(url.searchParams.get('t')).toBe('6');
+        // a 源共 3 页：第 1 页 2 条、第 2 页 1 条
+        if (url.searchParams.get('pg') === '2') return new Response(page([vod(3, '第二页片')], 3, 60));
         return new Response(page([vod(1, '乾坤圈', { vod_area: '中国大陆 / 中国香港', vod_class: '动作,奇幻' }), vod(2, '福利速递', { type_name: '福利视频' })], 3, 60));
       }
       expect(url.searchParams.get('t')).toBe('21');
+      // b 源只有 1 页：第 2 页为空
+      if (url.searchParams.get('pg') === '2') return new Response(page([], 1, 2));
       return new Response(page([vod(1, '哪吒', { vod_area: '大陆' }), vod(9, '乾坤圈')], 1, 2));
     });
 
     const res = await POST(makeRequest({ sources: srcs('leaf'), filterAdult: true, leaf: '动作片', page: 1 }));
     expect(res.status).toBe(200);
     const data = (await res.json()) as LibraryResponse;
-    // a 源两页、b 源一页 → 还有下一页
+    // 每批每源 2 页；a 源第 2 页 < pagecount 3 → 还有下一批
     expect(data).toMatchObject({ page: 1, hasMore: true, failures: [] });
-    expect(data.items.map((i) => `${i.sourceKey}:${i.vodId}`).sort()).toEqual(['bfzy:1', 'bfzy:9', 'lzi:1']);
+    expect(data.items.map((i) => `${i.sourceKey}:${i.vodId}`).sort()).toEqual(['bfzy:1', 'bfzy:9', 'lzi:1', 'lzi:3']);
     const li = data.items.find((i) => i.sourceKey === 'lzi')!;
     expect(li.areas).toEqual(['中国大陆', '中国香港']);
     expect(li.yearNum).toBe(2024);
     expect(li.classTags).toEqual(['动作', '奇幻']);
     expect(data.items.some((i) => i.name === '福利速递')).toBe(false);
-    expect(fetchMock).toHaveBeenCalledTimes(4); // 2 × ac=list + 2 × videolist
+    expect(fetchMock).toHaveBeenCalledTimes(6); // 2 × ac=list + 2 源 × 2 页 videolist
   });
 
-  it('最近更新：按 h=24 取，不请求分类树；第 2 页 hasMore 为 false', async () => {
-    const fetchMock = mockUpstream(() => new Response(page([vod(5, '新片')], 2, 40)));
+  it('最近更新：按 h=72 取，不请求分类树；每批 2 页，第 2 批取第 3–4 页，源站只有 2 页 → hasMore 为 false', async () => {
+    const fetchMock = mockUpstream((url) => new Response(page([vod(5 + Number(url.searchParams.get('pg')), '新片')], 2, 40)));
     const res = await POST(makeRequest({ sources: [srcs('recent')[0]], recent: true, page: 2 }));
     const data = (await res.json()) as LibraryResponse;
     expect(data.hasMore).toBe(false);
-    expect(data.items).toHaveLength(1);
-    const url = new URL(String(fetchMock.mock.calls[0][0]));
-    expect(url.searchParams.get('h')).toBe('24');
-    expect(url.searchParams.get('pg')).toBe('2');
-    expect(url.searchParams.get('t')).toBeNull();
+    expect(data.items).toHaveLength(2);
+    const urls = fetchMock.mock.calls.map((c) => new URL(String(c[0])));
+    expect(urls.map((u) => u.searchParams.get('pg')).sort()).toEqual(['3', '4']);
+    expect(urls[0].searchParams.get('h')).toBe('72');
+    expect(urls[0].searchParams.get('t')).toBeNull();
+  });
+
+  it('源多时按批轮换：10 个源每批 6 个 → 跨步分成 2 组，第 1 批与第 2 批各一半，第 3 批回到第一组的第 3–4 页', async () => {
+    const sources = Array.from({ length: 10 }, (_, i) => ({ key: `s${i}`, name: `源${i}`, url: `https://rot-s${i}.example.com/api.php` }));
+    const requested: string[] = [];
+    mockUpstream((url) => {
+      if (url.searchParams.get('ac') === 'list') return new Response(JSON.stringify({ code: 1, class: CLASSES_LZI }));
+      const idx = Number(url.hostname.match(/s(\d+)\./)?.[1] ?? -1);
+      const pg = Number(url.searchParams.get('pg'));
+      requested.push(`${idx}:${pg}`);
+      return new Response(page([vod(idx * 10 + pg, `片${idx}-${pg}`)], 5));
+    });
+    const first = (await (await POST(makeRequest({ sources, leaf: '动作片', page: 1 }))).json()) as LibraryResponse;
+    expect(requested.filter((r) => r.endsWith(':1') || r.endsWith(':2')).sort()).toEqual(['0:1', '0:2', '2:1', '2:2', '4:1', '4:2', '6:1', '6:2', '8:1', '8:2']);
+    expect(first.items.map((i) => i.sourceKey)).toEqual(['s0', 's0', 's2', 's2', 's4', 's4', 's6', 's6', 's8', 's8']);
+    expect(first.hasMore).toBe(true);
+
+    requested.length = 0;
+    const second = (await (await POST(makeRequest({ sources, leaf: '动作片', page: 2 }))).json()) as LibraryResponse;
+    expect(requested.sort()).toEqual(['1:1', '1:2', '3:1', '3:2', '5:1', '5:2', '7:1', '7:2', '9:1', '9:2']);
+    expect(second.items.every((i) => ['s1', 's3', 's5', 's7', 's9'].includes(i.sourceKey))).toBe(true);
+
+    requested.length = 0;
+    const third = (await (await POST(makeRequest({ sources, leaf: '动作片', page: 3 }))).json()) as LibraryResponse;
+    expect(requested.sort()).toEqual(['0:3', '0:4', '2:3', '2:4', '4:3', '4:4', '6:3', '6:4', '8:3', '8:4']);
+    // 第一组第 4 页 < pagecount 5 → 还有
+    expect(third.hasMore).toBe(true);
   });
 
   it('某源没有该分类就跳过；某源失败进 failures 且不影响其他源', async () => {
@@ -199,11 +230,12 @@ describe('POST /api/library', () => {
   });
 
   it('sourceKey 只取指定源；既无 leaf 也无 recent 返回 400', async () => {
-    const fetchMock = mockUpstream(() => new Response(page([vod(1, 'x')])));
+    const fetchMock = mockUpstream((url) => new Response(page([vod(Number(url.searchParams.get('pg')), 'x')])));
     const res = await POST(makeRequest({ sources: srcs('one'), recent: true, sourceKey: 'bfzy' }));
-    expect((await res.json()).items).toHaveLength(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((await res.json()).items).toHaveLength(2); // 每批 2 页
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(String(fetchMock.mock.calls[0][0])).toContain('one-b.example.com');
+    expect(fetchMock.mock.calls.map((c) => new URL(String(c[0])).searchParams.get('pg')).sort()).toEqual(['1', '2']);
 
     expect((await POST(makeRequest({ sources: srcs('noleaf2') }))).status).toBe(400);
     expect((await POST(makeRequest({ sources: [], leaf: '动作片' }))).status).toBe(400);

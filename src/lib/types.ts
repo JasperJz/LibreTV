@@ -102,7 +102,8 @@ export type HomeRowKey =
   | 'tv-jp'
   | 'anime-cn'
   | 'anime-jp'
-  | 'variety';
+  | 'variety'
+  | 'documentary';
 
 export interface HomeRowSetting {
   key: HomeRowKey;
@@ -117,6 +118,10 @@ export interface RecommendRow {
   items: SearchResultItem[];
   ok: boolean;
   error?: string;
+  /** 本行来自第几批（0 起）：首页按批扩展——先各源第 1 页快速出图，再第 2–3 页 / 更多源 */
+  batch: number;
+  /** 还有没有下一批可取 */
+  hasMore: boolean;
 }
 
 export interface RecommendResponse {

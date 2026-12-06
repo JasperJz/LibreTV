@@ -162,17 +162,18 @@ export const api = {
       signal,
     }),
 
-  /** 首页「自家源」推荐行：一次请求若干行（每行每源一次上游请求，按行懒加载） */
+  /** 首页「自家源」推荐行：一次请求若干行；batch 0 各源第 1 页快速出图，后续批扩展更多源 / 更深页 */
   recommend: (
     rows: { key: HomeRowKey | 'custom'; leaf?: string }[],
     sources: SourceConfig[],
     filterAdult: boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    batch = 0
   ) =>
     request<RecommendResponse>('/api/recommend', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rows, sources, filterAdult }),
+      body: JSON.stringify({ rows, sources, filterAdult, batch }),
       signal,
     }),
 

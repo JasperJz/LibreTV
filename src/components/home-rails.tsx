@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { normalizeTitle } from '@/lib/cms-parser';
 import { findLeaf } from '@/lib/cms-library';
 import { homeRowDef } from '@/lib/home-rows';
@@ -95,30 +95,62 @@ export function SourceRails({ onOpen }: { onOpen: (item: SearchResultItem) => vo
   );
 }
 
+/** 一屏窗口露出的卡片数；「换一批」按窗口翻页 */
+const RAIL_WINDOW = 30;
+
 function Rail({ rowKey, leaf, title, sources, signature, filterAdult, lazy, exclude, onOpen }: RailProps) {
   // 懒加载行：进入视口后才请求（停 300ms，快速滚过不触发）；首屏行直接请求
   const { ref, inView } = useInView<HTMLDivElement>(true, lazy ? 300 : 0);
   const active = inView || !lazy;
-  const query = useQuery({
+  const query = useInfiniteQuery({
     queryKey: ['recommend-row', rowKey, leaf ?? '', signature, filterAdult],
-    queryFn: async ({ signal }): Promise<RecommendRow> => {
-      const res = await api.recommend([{ key: rowKey, leaf }], sources, filterAdult, signal);
+    queryFn: async ({ signal, pageParam }): Promise<RecommendRow> => {
+      const res = await api.recommend([{ key: rowKey, leaf }], sources, filterAdult, signal, pageParam);
       const row = res.rows[0];
       if (!row) throw new ApiError('推荐数据格式错误', 502);
       if (!row.ok) throw new ApiError(row.error ?? '没有可用内容', 502);
-      if (useAppStore.getState().titleIndexEnabled) void indexTitles(row.items).catch(() => {});
+      indexItemsForSearch(row.items);
       return row;
     },
+    initialPageParam: 0,
+    getNextPageParam: (last) => (last.hasMore ? last.batch + 1 : undefined),
     enabled: active && sources.length > 0,
     staleTime: ROW_STALE_MS,
     retry: false,
   });
 
-  const items = useMemo(() => {
-    if (!query.data) return [];
-    if (!exclude || exclude.size === 0) return query.data.items;
-    return query.data.items.filter((item) => !exclude.has(normalizeTitle(item.name || '')));
+  // 跨批累计：按片名去重（首批靠前的源优先），排除最近看过的
+  const all = useMemo(() => {
+    const seen = new Set<string>();
+    const out: SearchResultItem[] = [];
+    for (const page of query.data?.pages ?? []) {
+      for (const item of page.items) {
+        const key = normalizeTitle(item.name || '');
+        if (!key || seen.has(key) || exclude?.has(key)) continue;
+        seen.add(key);
+        out.push(item);
+      }
+    }
+    return out;
   }, [query.data, exclude]);
+
+  const [windowIndex, setWindowIndex] = useState(0);
+  const windowCount = Math.max(1, Math.ceil(all.length / RAIL_WINDOW));
+  const current = Math.min(windowIndex, windowCount - 1);
+  const visible = all.slice(current * RAIL_WINDOW, current * RAIL_WINDOW + RAIL_WINDOW);
+  const remainingAfter = all.length - (current + 1) * RAIL_WINDOW;
+
+  // 快翻到头（或首批为空）时预取下一批：更多源 / 更深页
+  useEffect(() => {
+    if (!active || !query.hasNextPage || query.isFetchingNextPage) return;
+    if (remainingAfter < RAIL_WINDOW / 2) void query.fetchNextPage();
+  }, [active, query.hasNextPage, query.isFetchingNextPage, remainingAfter, query]);
+
+  // 换窗口后回到行首
+  const scrollerRef = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    scrollerRef.current?.scrollTo({ left: 0 });
+  }, [current]);
 
   if (!active) {
     return (
@@ -127,7 +159,7 @@ function Rail({ rowKey, leaf, title, sources, signature, filterAdult, lazy, excl
       </div>
     );
   }
-  if (query.isError) {
+  if (query.isError && all.length === 0) {
     return (
       <div>
         <RailHeading title={title} />
@@ -149,13 +181,34 @@ function Rail({ rowKey, leaf, title, sources, signature, filterAdult, lazy, excl
     );
   }
   // 该分类在当前源里没有内容（或全被成人过滤掉）：整行不占位
-  if (items.length === 0) return null;
+  if (visible.length === 0) return null;
+
+  const canShuffle = windowCount > 1 || Boolean(query.hasNextPage);
+  const shuffle = () => {
+    // 已经是最后一个窗口：先拉下一批，数据到了窗口自然前进
+    if (current + 1 >= windowCount && !query.hasNextPage) setWindowIndex(0);
+    else setWindowIndex(current + 1);
+  };
 
   return (
     <div>
-      <RailHeading title={title} />
-      <ul className="flex gap-3 overflow-x-auto scrollbar-thin pb-1 snap-x" aria-label={title}>
-        {items.map((item) => (
+      <RailHeading
+        title={title}
+        extra={
+          canShuffle ? (
+            <button
+              className="btn-ghost btn-sm"
+              onClick={shuffle}
+              disabled={query.isFetchingNextPage}
+              aria-label={`${title}：换一批`}
+            >
+              {query.isFetchingNextPage ? '加载中…' : '换一批'}
+            </button>
+          ) : null
+        }
+      />
+      <ul ref={scrollerRef} className="flex gap-3 overflow-x-auto scrollbar-thin pb-1 snap-x" aria-label={title}>
+        {visible.map((item) => (
           <li key={`${item.sourceKey}_${item.vodId}`} className="shrink-0 snap-start w-[108px] sm:w-[128px]">
             <RailCard item={item} onClick={() => onOpen(item)} />
           </li>
@@ -165,8 +218,13 @@ function Rail({ rowKey, leaf, title, sources, signature, filterAdult, lazy, excl
   );
 }
 
-function RailHeading({ title }: { title: string }) {
-  return <h2 className="text-base font-semibold text-content mb-2.5">{title}</h2>;
+function RailHeading({ title, extra }: { title: string; extra?: React.ReactNode }) {
+  return (
+    <div className="flex items-center justify-between gap-3 mb-2.5">
+      <h2 className="text-base font-semibold text-content">{title}</h2>
+      {extra}
+    </div>
+  );
 }
 
 function RailSkeleton({ title, hideTitle }: { title: string; hideTitle?: boolean }) {

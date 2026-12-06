@@ -1,0 +1,19 @@
+{
+  "name": "中文采集站（LibreTV 自用补充源）",
+  "version": 2,
+  "description": "2026-12 实测通过的中文 MacCMS10 采集站：分类树正常、列表 ≥6 万条、每日更新、片名全中文、无 Cloudflare 拦截；只含点播源。以后加减源只改本文件，线上不用重新发版（DEFAULT_SUBSCRIPTIONS 订阅，refreshDays 3）。",
+  "updatedAt": "2026-12-07",
+  "sources": [
+    { "name": "速播资源", "url": "https://subozy.com/api.php/provide/vod", "isAdult": false },
+    { "name": "红牛资源", "url": "https://www.hongniuzy2.com/api.php/provide/vod", "isAdult": false },
+    { "name": "光速资源", "url": "https://api.guangsuapi.com/api.php/provide/vod", "isAdult": false },
+    { "name": "极速资源", "url": "https://jszyapi.com/api.php/provide/vod", "isAdult": false },
+    { "name": "华夏资源", "url": "https://hhzyapi.com/api.php/provide/vod", "isAdult": false },
+    { "name": "虎牙资源", "url": "https://huyazy.net/api.php/provide/vod", "isAdult": false },
+    { "name": "魔都资源", "url": "https://caiji.moduapi.cc/api.php/provide/vod", "isAdult": false },
+    { "name": "电影天堂资源", "url": "https://caiji.dyttzyapi.com/api.php/provide/vod", "isAdult": false },
+    { "name": "爱坤资源", "url": "https://ikunzyapi.com/api.php/provide/vod", "isAdult": false },
+    { "name": "U酷资源", "url": "https://api.ukuapi88.com/api.php/provide/vod", "isAdult": false },
+    { "name": "最大资源", "url": "https://api.zuidapi.com/api.php/provide/vod", "isAdult": false }
+  ]
+}
