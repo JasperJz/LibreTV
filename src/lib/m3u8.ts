@@ -38,26 +38,48 @@ export function makeAbsolute(url: string, base: string | undefined): string {
 /** 通过 URI 属性引用资源的标签：key/map，以及主播放列表里的备用音轨/字幕（EXT-X-MEDIA）和 I 帧播放列表 */
 const URI_ATTR_TAGS = ['#EXT-X-KEY', '#EXT-X-MAP', '#EXT-X-MEDIA:', '#EXT-X-I-FRAME-STREAM-INF', '#EXT-X-SESSION-KEY'];
 
-/** 将 m3u8 中的地址改写为经过本站代理的地址（分片/key/map 同样改写）。
- *  prefix 可指定代理地址基座（直播流走 /api/live/stream?url=，点播默认 /api/proxy?url=） */
+/** 按内容判断是否为 m3u8（上游 Content-Type 常是 octet-stream 或 text/plain，不能只信它）：
+ *  入参是响应流开头的若干字节，允许 BOM 与前导空白 */
+export function isPlaylistText(head: Uint8Array): boolean {
+  let i = 0;
+  // UTF-8 BOM（EF BB BF）与常见的前导空白 / NUL 都跳过
+  if (head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) i = 3;
+  while (i < head.length && [0x20, 0x09, 0x0a, 0x0d, 0x00].includes(head[i])) i++;
+  const sig = '#EXTM3U';
+  if (head.length - i < sig.length) return false;
+  for (let k = 0; k < sig.length; k++) {
+    if (head[i + k] !== sig.charCodeAt(k)) return false;
+  }
+  return true;
+}
+
+/**
+ * 将 m3u8 中的地址改写为经过本站代理的地址（分片/key/map 同样改写）。
+ * prefix 可指定代理地址基座（直播流走 /api/live/stream?url=，点播默认 /api/proxy?url=）。
+ * toHref 可传入自定义地址构造器（投屏直链用它给每个子资源单独签名）：
+ * 入参是已按 baseUrl 锚定的绝对地址，返回值直接写进播放列表；提供时忽略 prefix。
+ */
 export function rewriteM3u8(
   content: string,
   baseUrl: string,
   depth = 0,
-  prefix: string = PROXY_BASE
+  prefix: string = PROXY_BASE,
+  toHref?: (absoluteUrl: string, depth: number) => string
 ): string {
   if (depth > 5) return content;
+  const toTarget = (uri: string): string =>
+    toHref ? toHref(makeAbsolute(uri, baseUrl), depth) : prefix + encodeURIComponent(makeAbsolute(uri, baseUrl));
   const lines = content.split('\n');
   const out = lines.map((line) => {
     if (URI_ATTR_TAGS.some((tag) => line.startsWith(tag))) {
       return line.replace(/(URI=")([^"]+)(")/g, (m, p1: string, uri: string, p2: string) => {
         if (isProxiedUri(uri)) return m;
-        return p1 + prefix + encodeURIComponent(makeAbsolute(uri, baseUrl)) + p2;
+        return p1 + toTarget(uri) + p2;
       });
     }
     if (line.startsWith('#') || line.trim() === '') return line;
     if (isProxiedUri(line)) return line;
-    return prefix + encodeURIComponent(makeAbsolute(line, baseUrl));
+    return toTarget(line);
   });
   return out.join('\n');
 }

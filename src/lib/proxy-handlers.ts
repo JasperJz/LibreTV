@@ -39,6 +39,8 @@ const HEADER_TIMEOUT_MS = 15_000;
 const UA =
   process.env.USER_AGENT ||
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+/** 投屏直链（cast-handlers.ts）拉上游时沿用同一个 UA，保证两条链路行为一致 */
+export const PROXY_USER_AGENT = UA;
 
 /**
  * 精确域名匹配：仅 `douban.com` 本身及其子域放行。

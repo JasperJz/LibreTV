@@ -20,7 +20,8 @@ export function isPasswordConfigured(): boolean {
   return getPassword().length > 0;
 }
 
-function getSecret(): string {
+/** 服务端签名密钥：投屏直链（cast-link.ts）与遥控房间（remote-rooms.ts）也以它派生各自的 HMAC（各自带域前缀，互不通用） */
+export function getSecret(): string {
   if (process.env.PROXY_SECRET) return process.env.PROXY_SECRET;
   return crypto.createHash('sha256').update(getPassword() + ':libretv::session-salt').digest('hex');
 }

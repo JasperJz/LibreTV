@@ -52,6 +52,8 @@ export interface PlayerSkipApi {
   seek(seconds: number): void;
   /** 暂停播放：记录标记前先定格，避免点击到读取之间视频继续走 */
   pause(): void;
+  /** 继续播放（电视模式 OK 键 / 手机遥控） */
+  play(): void;
   /** 当前是否处于暂停状态 */
   isPaused(): boolean;
 }
@@ -683,6 +685,13 @@ export function PlayerShell({
       pause: () => {
         try {
           artRef.current?.pause();
+        } catch {
+          /* 忽略 */
+        }
+      },
+      play: () => {
+        try {
+          void artRef.current?.play();
         } catch {
           /* 忽略 */
         }

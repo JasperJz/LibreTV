@@ -6,6 +6,8 @@ import { ToastProvider } from './toast';
 import { AuthProvider } from './auth';
 import { ThemeProvider } from './theme';
 import { GlobalDownloadManager } from './download-manager';
+import { TvModeGate, TvModeController } from './tv-mode';
+import { TvRemoteHost } from './tv-remote-host';
 import { useAppStore, hydrateLiveProbeResults } from '@/lib/store';
 import { api, STATUS_QUERY_KEY } from '@/lib/client-api';
 import { applyEnvPresets } from '@/lib/subscription-sync';
@@ -50,7 +52,15 @@ export function Providers({ children }: { children: ReactNode }) {
           {/* 全站常驻：下载事件监听（enqueueDownload）依赖它存在——
               挂在 Header 里会让 /watch 等不渲染 Header 的页面派发的事件凭空丢失 */}
           <GlobalDownloadManager />
-          <AuthProvider>{children}</AuthProvider>
+          {/* 电视模式：判定 + 遥控器方向键 / 返回键 / 自动聚焦，登录框显示时也要能用 */}
+          <TvModeGate />
+          <TvModeController />
+          {/* TvRemoteHost 要读登录状态（告诉手机「电视还没登录」），所以放在 AuthProvider 里面 */}
+          <AuthProvider>
+            {children}
+            {/* 电视端遥控配对：仅在电视模式下建房间并保持连接 */}
+            <TvRemoteHost />
+          </AuthProvider>
         </ToastProvider>
       </ThemeProvider>
     </QueryClientProvider>

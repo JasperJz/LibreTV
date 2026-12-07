@@ -30,6 +30,7 @@ import { exportConfig, importConfig } from '@/lib/db';
 import { PERSIST_KEY } from '@/lib/persist-storage';
 import { copyToClipboard } from '@/lib/clipboard';
 import { useAuth } from './auth';
+import { TvModeSettingRow } from './tv-mode-setting';
 import { api } from '@/lib/client-api';
 import { AUTO_REFRESH_MAX_FAIL_STREAK, syncSourceSubscription } from '@/lib/subscription-sync';
 import {
@@ -606,6 +607,7 @@ function PlaybackPanel() {
           checked={store.miniProgressBar}
           onChange={(v) => store.updateSettings({ miniProgressBar: v })}
         />
+        <TvModeSettingRow />
       </div>
 
       {markCount > 0 && (

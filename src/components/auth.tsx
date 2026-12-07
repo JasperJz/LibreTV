@@ -6,6 +6,8 @@ import { api, onUnauthorized, STATUS_QUERY_KEY } from '@/lib/client-api';
 import { applyEnvPresets } from '@/lib/subscription-sync';
 import type { AuthStatusResponse } from '@/lib/types';
 import { useToast } from './toast';
+import { useTvMode } from './tv-mode';
+import { TvLoginPanel } from './tv-login-panel';
 
 /**
  * 认证上下文：
@@ -114,6 +116,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [toast, queryClient]);
 
+  // 电视端：手机遥控完成「授权电视登录」后，/api/auth/ticket 已经种下会话 cookie，
+  // TvRemoteHost 会派发这个事件；这里走与密码登录完全相同的收尾（刷新查询、同步预置）
+  useEffect(() => {
+    const onGranted = () => void handleLoginSuccess();
+    window.addEventListener('libretv:auth-granted', onGranted);
+    return () => window.removeEventListener('libretv:auth-granted', onGranted);
+  }, [handleLoginSuccess]);
+
   return (
     <AuthContext.Provider value={{ checked, verified, setupRequired, version, openLogin, logout }}>
       {children}
@@ -141,10 +151,14 @@ function LoginModal({
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  // 电视模式默认显示「手机扫码帮投影仪登录」；manual 时退回遥控器输密码
+  const tvMode = useTvMode();
+  const [manual, setManual] = useState(false);
+  const showTvPanel = tvMode && !setupRequired && !manual;
 
   useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
+    if (!showTvPanel) inputRef.current?.focus();
+  }, [showTvPanel]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -194,6 +208,10 @@ function LoginModal({
           </>
         ) : (
           <>
+            {showTvPanel ? (
+              <TvLoginPanel onUsePassword={() => setManual(true)} />
+            ) : (
+            <>
             <h2 className="text-lg font-semibold text-content mb-1">访问验证</h2>
             <p className="text-sm text-muted mb-4">请输入密码继续访问</p>
             <form
@@ -216,6 +234,8 @@ function LoginModal({
                 {loading ? '验证中...' : '进入'}
               </button>
             </form>
+            </>
+            )}
           </>
         )}
       </div>

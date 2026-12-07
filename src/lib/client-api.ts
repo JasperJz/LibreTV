@@ -118,6 +118,29 @@ export const api = {
   logout: () => request<{ success: boolean }>('/api/auth', { method: 'DELETE' }),
 
   /**
+   * 把一条片源地址签成限时「投屏直链」（见 lib/cast-link.ts）。
+   * 返回的是站内路径，调用方按 window.location.origin 补成完整地址。
+   */
+  castLink: (url: string, opts: { adFilter?: boolean; ttlHours?: number; signal?: AbortSignal } = {}) =>
+    request<{ path: string; expiresAt: number; adFilter: boolean }>('/api/cast/link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, adFilter: opts.adFilter, ttlHours: opts.ttlHours }),
+      signal: opts.signal,
+    }),
+
+  /**
+   * 用电视端遥控配对拿到的登录票据换会话 cookie（单次有效，120 秒内）。
+   * 成功即已登录；失败抛 ApiError。
+   */
+  loginWithTicket: (ticket: string) =>
+    request<{ success: boolean }>('/api/auth/ticket', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket }),
+    }),
+
+  /**
    * 聚合搜索。传入 onSource 时走 /api/search?stream=1 的 NDJSON 流：
    * 每个源结算立即回调（健康源结果不再等坏源超时），最终以聚合结果 resolve。
    * 未传 onSource 或流不可用时回退为一次性 JSON 请求。

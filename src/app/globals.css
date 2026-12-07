@@ -218,3 +218,21 @@ body {
     min-width: 40px !important;
   }
 }
+
+/* ——— 电视模式（投影仪 / 电视浏览器 + 遥控器）———
+   遥控器没有 hover：焦点环必须常显且够粗；根字号放大一档，隔两三米也看得清。
+   类名由 TvModeGate 按设置 / UA 写在 <html> 上 */
+.tv-mode {
+  font-size: 118.75%;
+}
+.tv-mode :focus {
+  outline: 3px solid rgb(var(--c-accent)) !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 0 7px rgb(var(--c-accent) / 0.22) !important;
+}
+/* 文本框自身有边框高亮，不再叠双环 */
+.tv-mode input:focus,
+.tv-mode textarea:focus {
+  box-shadow: none !important;
+  border-color: rgb(var(--c-accent));
+}

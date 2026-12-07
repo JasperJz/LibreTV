@@ -9,6 +9,7 @@ import { migrateSkipMarks, type SkipMark, type SkipSegment } from './skip-marks'
 import { isQualityEntryFresh, mergeQualityEntries, qualityKey } from './quality';
 import { clearLiveProbeResultsDb, loadLiveProbeResults, saveLiveProbeResults } from './db';
 import { PERSIST_KEY, createThrottledStorage, subscribePersistChanges } from './persist-storage';
+import { parseTvModeSetting, type TvModeSetting } from './tv-mode';
 
 /**
  * 全局设置（zustand + localStorage 持久化）。
@@ -31,6 +32,8 @@ export interface AppSettings {
    */
   doubanCategories: DoubanCategory[];
   autoplayNext: boolean;
+  /** 电视模式（遥控器操作）：auto 按 UA / 触摸 / 屏幕判断，on / off 强制 */
+  tvMode: TvModeSetting;
   /**
    * 音量放大（Web Audio 增益链，约 1.8 倍）：默认关闭。
    * 增益与 video.volume 相乘，对所有音量档位生效，会整体抬高响度，
@@ -365,6 +368,7 @@ export const useAppStore = create<AppState>()(
       recommendSourceTouched: false,
       doubanCategories: [],
       autoplayNext: true,
+      tvMode: 'auto',
       // 音量放大默认关闭：开启后对所有音量档位整体抬高约 1.8 倍，交给用户显式选择
       volumeBoost: false,
       // 细进度条默认开启：这是多年既有行为，新增的只是「可以关掉」的入口
@@ -962,6 +966,8 @@ export const useAppStore = create<AppState>()(
           // 加源后默认行从 5 行扩到 8 行：没改过行的老快照整体升到新默认，改过的只补缺失行
           state.homeRows = upgradeHomeRows(state.homeRows);
         }
+        // 电视模式只认 auto / on / off，存量里的其它值一律回落 auto
+        state.tvMode = parseTvModeSetting(state.tvMode);
         return state as AppState;
       },
       // envSources 由服务端每次下发，不进 localStorage；
@@ -997,6 +1003,7 @@ export const useAppStore = create<AppState>()(
         forYouEnabled: s.forYouEnabled,
         fuzzySearchEnabled: s.fuzzySearchEnabled,
         titleIndexEnabled: s.titleIndexEnabled,
+        tvMode: parseTvModeSetting(s.tvMode),
       }),
       // 同步 storage 会在模块加载时立即 rehydrate（早于 React hydration），
       // 一旦首屏渲染依赖持久化状态就会与 SSR 输出不一致。

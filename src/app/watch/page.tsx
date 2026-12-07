@@ -17,6 +17,7 @@ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) =
 });
 import { EmptyState, LoadingState, Spinner } from '@/components/states';
 import { SwitchSourceModal } from '@/components/switch-source';
+import { CastPanel } from '@/components/cast-panel';
 import { SkipMarkPanel } from '@/components/skip-mark-panel';
 import {
   endingTailSeconds,
@@ -30,6 +31,9 @@ import { useToast } from '@/components/toast';
 import { enqueueDownload } from '@/components/download-manager';
 import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
+import { useTvMode } from '@/components/tv-mode';
+import { useTvWatchControls } from '@/components/tv-watch-controls';
+import { TvWatchMenu } from '@/components/tv-watch-menu';
 import { resolveSource, useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
 import {
@@ -70,6 +74,8 @@ function WatchContent() {
 
   const [reversed, setReversed] = useState(false);
   const [switchOpen, setSwitchOpen] = useState(false);
+  /** 投屏面板：把当前集变成直链交给投影仪 / 电视端播放 */
+  const [castOpen, setCastOpen] = useState(false);
   const [skipPanelOpen, setSkipPanelOpen] = useState(false);
   // 播放器对外暴露的精确时间读取接口（「记录当前」用），随播放器卸载置空
   const playerApiRef = useRef<PlayerSkipApi | null>(null);
@@ -245,6 +251,33 @@ function WatchContent() {
     [markKey, toast]
   );
 
+  // 电视模式：遥控器按键（捕获阶段）+ 向手机遥控广播播放状态 + 执行手机发来的命令
+  const tvMode = useTvMode();
+  const tvControls = useTvWatchControls({
+    enabled: tvMode,
+    playerApiRef,
+    title: videoTitle,
+    index: currentIndex,
+    count: episodes.length,
+    needAuth: !verified,
+    onPrev: () => goEpisode(currentIndex - 1),
+    onNext: () => goEpisode(currentIndex + 1),
+    onEpisode: (i) => goEpisode(i),
+    onExit: () => router.push('/'),
+  });
+  const closeTvMenu = useCallback(() => tvControls.setMenuOpen(false), [tvControls]);
+
+  useEffect(() => {
+    if (!tvMode) return;
+    try {
+      if (sessionStorage.getItem('libretv-tv-hint')) return;
+      sessionStorage.setItem('libretv-tv-hint', '1');
+    } catch {
+      return;
+    }
+    toast('电视模式：←/→ 快退快进，↑/↓ 呼出菜单，OK 播放暂停', 'info');
+  }, [tvMode, toast]);
+
   // Alt+←/→ 集数切换快捷键
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -286,7 +319,7 @@ function WatchContent() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="min-h-screen flex flex-col" data-tv-no-autofocus>
       <header className="sticky top-0 z-40 bg-surface/90 backdrop-blur border-b border-line">
         <div className="max-w-7xl mx-auto px-3 sm:px-4 h-14 flex items-center gap-1.5 sm:gap-3">
           <BackButton />
@@ -317,6 +350,16 @@ function WatchContent() {
               <Icon name="download" className="w-4 h-4 sm:hidden" />
               <span className="hidden sm:inline">下载本集</span>
               <span className="sr-only sm:hidden">下载本集</span>
+            </button>
+            <button
+              className="btn-ghost btn-sm"
+              onClick={() => setCastOpen(true)}
+              disabled={!currentUrl}
+              aria-label="投屏：把本集投到投影仪或电视"
+            >
+              <Icon name="cast" className="w-4 h-4 sm:hidden" />
+              <span className="hidden sm:inline">投屏</span>
+              <span className="sr-only sm:hidden">投屏</span>
             </button>
             <button className="btn-ghost btn-sm" onClick={() => setSwitchOpen(true)}>
               切换资源
@@ -493,6 +536,42 @@ function WatchContent() {
           currentVodId={vodId}
           currentIndex={currentIndex}
           onClose={() => setSwitchOpen(false)}
+        />
+      )}
+      {castOpen && currentUrl && (
+        <CastPanel
+          url={currentUrl}
+          title={videoTitle}
+          episodeLabel={
+            episodes.length > 0 ? `第 ${currentIndex + 1}/${episodes.length} 集` : source.name
+          }
+          onClose={() => setCastOpen(false)}
+        />
+      )}
+      {tvMode && tvControls.menuOpen && (
+        <TvWatchMenu
+          onClose={closeTvMenu}
+          title={videoTitle}
+          index={currentIndex}
+          count={episodes.length}
+          playerApiRef={playerApiRef}
+          onPrev={() => {
+            closeTvMenu();
+            goEpisode(currentIndex - 1);
+          }}
+          onNext={() => {
+            closeTvMenu();
+            goEpisode(currentIndex + 1);
+          }}
+          onEpisode={(i) => {
+            closeTvMenu();
+            goEpisode(i);
+          }}
+          onCast={() => {
+            closeTvMenu();
+            setCastOpen(true);
+          }}
+          onExit={() => router.push('/')}
         />
       )}
     </div>
