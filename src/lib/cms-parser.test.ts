@@ -9,6 +9,7 @@ import {
   normalizeTitle,
   parseDetail,
   parseDetailPageHtml,
+  parsePlayLines,
   parseSearchList,
 } from './cms-parser';
 
@@ -254,5 +255,29 @@ describe('filterRelevantResults', () => {
     expect(filterRelevantResults([
       { name: '10月17日 足球联赛' }, {}, { name: '' }, relevant,
     ], '赛博朋克：边缘行者 2')).toEqual([relevant]);
+  });
+});
+
+describe('parsePlayLines', () => {
+  it('按 $$$ 拆线路，按 #拆集，集名 $ 地址；只保留 http(s) 地址', () => {
+    const lines = parsePlayLines(
+      '第1集$http://a.example.com/1.m3u8#第2集$http://a.example.com/2.m3u8$$$第1集$http://b.example.com/play/1',
+      'lzm3u8$$$/share'
+    );
+    expect(lines).toEqual([
+      { name: 'lzm3u8', urls: ['http://a.example.com/1.m3u8', 'http://a.example.com/2.m3u8'] },
+      { name: '/share', urls: ['http://b.example.com/play/1'] },
+    ]);
+  });
+
+  it('缺线路名时编为「线路N」，空地址和非 http(s) 地址丢弃', () => {
+    expect(parsePlayLines('第1集$ftp://x/1#第2集$#第3集$https://c.example.com/3.m3u8')).toEqual([
+      { name: '线路1', urls: ['https://c.example.com/3.m3u8'] },
+    ]);
+  });
+
+  it('没有 $ 的裸地址按整条当一集', () => {
+    expect(parsePlayLines('https://d.example.com/only.m3u8')).toEqual([{ name: '线路1', urls: ['https://d.example.com/only.m3u8'] }]);
+    expect(parsePlayLines('')).toEqual([]);
   });
 });

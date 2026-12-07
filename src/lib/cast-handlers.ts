@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
 import { isValidProxyUrl } from '@/lib/ssrf';
-import { fetchWithSafeRedirects } from '@/lib/fetch-utils';
+import { fetchWithSafeRedirects, getCache, setCache } from '@/lib/fetch-utils';
 import { rewriteM3u8, stripAdGroups, isProxiedUri, isPlaylistText } from '@/lib/m3u8';
 import {
   CAST_FLAG_ADFILTER,
@@ -14,10 +14,25 @@ import {
   verifyCastRequest,
 } from '@/lib/cast-link';
 import { PROXY_USER_AGENT, isM3u8TargetUrl } from '@/lib/proxy-handlers';
+import { CAST_BLOCK_INFO, isRegionDeniedText } from '@/lib/cast-contract';
+import type {
+  CastLinkBlocked,
+  CastLinkOk,
+  CastProbeVerdict,
+  CastTriedItem,
+  CastVia,
+} from '@/lib/cast-contract';
+import { probeCastTargetCached, readBodyHead } from '@/lib/cast-probe';
+import { cmsApiUrl, fetchCmsJson, fetchPlayLines } from '@/lib/cms-upstream';
+import type { CmsPlayLines } from '@/lib/cms-upstream';
+import { isAdultContent, normalizeTitle, parseSearchList } from '@/lib/cms-parser';
+import type { PlayLine } from '@/lib/cms-parser';
+import type { SourceConfig } from '@/lib/types';
 
 /**
  * 投屏直链的两端：
- * - POST /api/cast/link（需登录）：把一条片源地址签成限时直链；
+ * - POST /api/cast/link（需登录）：先预检「本站服务器能不能取到这条线路」，能取到才把片源地址
+ *   签成限时直链；取不到就说明原因，并在带了影片信息时自动找同一集的其它线路 / 其它来源；
  * - GET  /api/cast/<gid>/index.m3u8|c（不需要 cookie）：按签名放行并拉上游，
  *   播放列表改写成同样签名的子资源地址，分片 / 密钥原样流式透传。
  *
@@ -34,10 +49,63 @@ function isSSRFRejection(err: unknown): boolean {
   return err instanceof Error && /被拒绝/.test(err.message);
 }
 
+const NO_STORE = { 'Cache-Control': 'no-store' };
+
 export interface CastLinkBody {
   url?: unknown;
   adFilter?: unknown;
   ttlHours?: unknown;
+  probe?: unknown;
+  source?: unknown;
+  vodId?: unknown;
+  index?: unknown;
+  title?: unknown;
+  year?: unknown;
+  sources?: unknown;
+}
+
+/** 换线需要知道「这一集是哪部片的第几集、站内还有哪些源」 */
+export interface CastLinkContext {
+  currentUrl: string;
+  source: SourceConfig;
+  vodId: string;
+  index: number;
+  title: string;
+  year: string;
+  sources: SourceConfig[];
+}
+
+function asSource(value: unknown): SourceConfig | null {
+  if (!value || typeof value !== 'object') return null;
+  const v = value as Record<string, unknown>;
+  if (typeof v.key !== 'string' || typeof v.url !== 'string' || !/^https?:\/\//.test(v.url)) return null;
+  return {
+    key: v.key,
+    name: typeof v.name === 'string' && v.name ? v.name : v.key,
+    url: v.url,
+    detail: typeof v.detail === 'string' ? v.detail : undefined,
+    isAdult: v.isAdult === true,
+  };
+}
+
+function parseContext(body: CastLinkBody, currentUrl: string): CastLinkContext | null {
+  const source = asSource(body.source);
+  if (!source) return null;
+  const vodId = typeof body.vodId === 'string' || typeof body.vodId === 'number' ? String(body.vodId) : '';
+  if (!/^[\w-]+$/.test(vodId)) return null;
+  const rawIndex = Number(body.index);
+  const sources = Array.isArray(body.sources)
+    ? body.sources.map(asSource).filter((s): s is SourceConfig => s !== null)
+    : [];
+  return {
+    currentUrl,
+    source,
+    vodId,
+    index: Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0,
+    title: typeof body.title === 'string' ? body.title.trim() : '',
+    year: typeof body.year === 'string' || typeof body.year === 'number' ? String(body.year) : '',
+    sources,
+  };
 }
 
 /** 签发直链：只接受本站代理同样允许的公网 http(s) 地址 */
@@ -60,16 +128,295 @@ export async function handleCastLink(req: Request): Promise<Response> {
   }
   const ttlHours = Number(body.ttlHours);
   const ttlMs =
-    Number.isFinite(ttlHours) && ttlHours > 0 ? Math.round(ttlHours * 3600_000) : undefined;
-  const { grant, path } = createCastGrant(url, {
-    adFilter: body.adFilter === true,
-    ttlMs: ttlMs !== undefined ? Math.min(ttlMs, CAST_LINK_MAX_TTL_MS) : undefined,
-  });
-  return NextResponse.json(
-    { path, expiresAt: grant.expiresAt, adFilter: (grant.flags & CAST_FLAG_ADFILTER) !== 0 },
-    { headers: { 'Cache-Control': 'no-store' } }
+    Number.isFinite(ttlHours) && ttlHours > 0 ? Math.min(Math.round(ttlHours * 3600_000), CAST_LINK_MAX_TTL_MS) : undefined;
+
+  const issue = (target: string, probe: CastProbeVerdict | null, via?: CastVia): NextResponse => {
+    const { grant, path } = createCastGrant(target, {
+      adFilter: body.adFilter === true,
+      ttlMs,
+    });
+    const payload: CastLinkOk = {
+      path,
+      url: target,
+      expiresAt: grant.expiresAt,
+      adFilter: (grant.flags & CAST_FLAG_ADFILTER) !== 0,
+      probe,
+      ...(via ? { via } : {}),
+    };
+    return NextResponse.json(payload, { headers: NO_STORE });
+  };
+
+  // probe:false 只给测试和排障用：跳过预检直接签发
+  if (body.probe === false) return issue(url, null);
+
+  // 预检或换线过程里出了意料之外的错：按「说不清」处理，照常签发（面板会标「未确认」），
+  // 不给用户一个 500
+  try {
+    const verdict = await probeCastTargetCached(url);
+    // 能取到，或者说不清（超时 / 连接失败）：照常签发，未知的原因由面板标注「未确认」
+    if (verdict.verdict === 'ok' || verdict.verdict === 'unknown') return issue(url, verdict);
+
+    // 确定取不到：说明原因；带了影片信息就找替代线路
+    const info = CAST_BLOCK_INFO[verdict.verdict];
+    const current: CastTriedItem = { sourceName: '', line: '', reason: verdict.verdict, status: verdict.status };
+    const ctx = parseContext(body, url);
+    if (!ctx) {
+      return NextResponse.json(
+        { castable: false, reason: verdict.verdict, label: info.label, message: info.message, tried: [current], searched: false } satisfies CastLinkBlocked,
+        { headers: NO_STORE }
+      );
+    }
+    const alt = await findCastAlternative(ctx);
+    if (alt.url && alt.verdict && alt.via) return issue(alt.url, alt.verdict, alt.via);
+    const blocked: CastLinkBlocked = {
+      castable: false,
+      reason: verdict.verdict,
+      label: info.label,
+      message: info.message,
+      tried: [{ ...current, sourceName: ctx.source.name }, ...alt.tried],
+      searched: true,
+    };
+    return NextResponse.json(blocked, { headers: NO_STORE });
+  } catch (err) {
+    console.warn('[cast] 预检 / 换线出错，按未确认签发：', err instanceof Error ? err.message : err);
+    return issue(url, { verdict: 'unknown', status: null, ms: 0, detail: '预检过程出错' });
+  }
+}
+
+/* ───────────── 自动换线 ───────────── */
+
+const ALT_BUDGET_MS = 15_000;
+const STEP_TIMEOUT_MS = 6000;
+const LINES_CACHE_TTL_MS = 60_000;
+const MAX_ALT_LINES = 6;
+const MAX_ALT_SOURCES = 12;
+const MAX_ALT_CANDIDATES = 4;
+/** 到别的来源搜同名的死线：慢的源直接跳过，不值得让用户等 */
+const SEARCH_TIMEOUT_MS = 4500;
+const MAX_ALT_LINES_PER_CANDIDATE = 3;
+/** 第 2 步最多并行预检的线路数 */
+const MAX_ALT_PROBES = 12;
+/** 同时预检的条数：并行太多会把每条都拖到超时（2026-12-07 实测 9 条并行全部超时） */
+const PROBE_WAVE = 4;
+/** 都没取到时，把「说不清」的线路再探一次的条数 */
+const RETRY_UNKNOWN = 2;
+
+export interface SameTitleHit {
+  source: SourceConfig;
+  vodId: string;
+  name: string;
+  year: string;
+}
+
+export interface CastAlternativeDeps {
+  probe?: (url: string) => Promise<CastProbeVerdict>;
+  loadLines?: (source: SourceConfig, vodId: string, budgetMs: number) => Promise<CmsPlayLines>;
+  search?: (sources: SourceConfig[], title: string, budgetMs: number) => Promise<SameTitleHit[]>;
+}
+
+export interface CastAlternative {
+  url?: string;
+  verdict?: CastProbeVerdict;
+  via?: CastVia;
+  tried: CastTriedItem[];
+}
+
+function normalizeBase(url: string): string {
+  return url.replace(/\/+$/, '');
+}
+
+/** 这一集是 m3u8 的线路排前面（网页播放页投不了） */
+function orderLines(lines: PlayLine[], index: number): PlayLine[] {
+  return [...lines].sort(
+    (a, b) => Number(isM3u8TargetUrl(b.urls[index] ?? '')) - Number(isM3u8TargetUrl(a.urls[index] ?? ''))
   );
 }
+
+async function loadLines(source: SourceConfig, vodId: string, budgetMs: number): Promise<CmsPlayLines> {
+  const key = `cast-lines:${normalizeBase(source.url)}|${vodId}`;
+  const cached = getCache<CmsPlayLines>(key);
+  if (cached) return cached;
+  const lines = await fetchPlayLines(
+    source,
+    vodId,
+    AbortSignal.timeout(Math.max(500, Math.min(STEP_TIMEOUT_MS, budgetMs)))
+  );
+  if (!lines || !Array.isArray(lines.lines)) throw new Error('播放线路格式不对');
+  setCache(key, lines, LINES_CACHE_TTL_MS);
+  return lines;
+}
+
+/** 在给定的源里找同名影片：只取第 1 页、片名完全相同、去掉成人内容 */
+async function searchSameTitle(sources: SourceConfig[], title: string, budgetMs: number): Promise<SameTitleHit[]> {
+  const target = normalizeTitle(title);
+  if (!target || sources.length === 0) return [];
+  const results = await Promise.all(
+    sources.map(async (source) => {
+      try {
+        const data = await fetchCmsJson(cmsApiUrl(source, { wd: title, pg: 1 }), AbortSignal.timeout(budgetMs));
+        return parseSearchList(data, source)
+          .filter((item) => !isAdultContent(item.typeName) && normalizeTitle(item.name) === target)
+          .slice(0, 2)
+          .map((item) => ({ source, vodId: item.vodId, name: item.name, year: item.year || '' }));
+      } catch {
+        return [];
+      }
+    })
+  );
+  return results.flat();
+}
+
+/**
+ * 当前线路投不了时找替代：同一部片的其它线路 → 站内其它来源的同名影片，
+ * 取第一个本站服务器能取到的。只有预检结果为 ok 才采用；
+ * 说不清（unknown）的不采用，只记进 tried。
+ *
+ * 速度与取舍：查本片线路和到别的来源搜同名同时开始；预检一小批一小批并行
+ * （并行太多会把每条都拖到超时）；都没取到时，把「说不清」的按优先顺序再探一次。
+ * 整体受 ALT_BUDGET_MS 约束。
+ */
+export async function findCastAlternative(
+  ctx: CastLinkContext,
+  deps: CastAlternativeDeps = {}
+): Promise<CastAlternative> {
+  const deadline = Date.now() + ALT_BUDGET_MS;
+  const probe = deps.probe ?? ((u: string) => probeCastTargetCached(u));
+  const load = deps.loadLines ?? loadLines;
+  const search = deps.search ?? searchSameTitle;
+  const tried: CastTriedItem[] = [];
+  const exclude = new Set<string>([ctx.currentUrl]);
+  const left = () => deadline - Date.now();
+
+  interface Job {
+    source: SourceConfig;
+    vodName: string;
+    line: PlayLine;
+    url: string;
+    changedSource: boolean;
+  }
+  type Hit = { job: Job; verdict: Extract<CastProbeVerdict, { verdict: 'ok' }> };
+
+  /** 把线路变成待预检的任务（按优先顺序），已试过或不允许的地址直接跳过 */
+  const jobsOf = (source: SourceConfig, vodName: string, lines: PlayLine[], changedSource: boolean, limit: number): Job[] => {
+    const jobs: Job[] = [];
+    for (const line of orderLines(lines, ctx.index).slice(0, limit)) {
+      const url = ctx.index < line.urls.length ? line.urls[ctx.index] : '';
+      if (!url || exclude.has(url) || !isValidProxyUrl(url)) continue;
+      exclude.add(url);
+      jobs.push({ source, vodName, line, url, changedSource });
+    }
+    return jobs;
+  };
+
+  const record = (job: Job, verdict: CastProbeVerdict) => {
+    const entry = { sourceName: job.source.name, line: job.line.name, reason: verdict.verdict, status: verdict.status };
+    const at = tried.findIndex((t) => t.sourceName === entry.sourceName && t.line === entry.line);
+    if (at >= 0) tried[at] = entry;
+    else tried.push(entry);
+  };
+
+  /** 预检一条线路：取到才算命中 */
+  const probeOne = async (job: Job): Promise<Hit | null> => {
+    if (left() <= 0) return null;
+    const verdict = await probe(job.url);
+    record(job, verdict);
+    return verdict.verdict === 'ok' ? { job, verdict } : null;
+  };
+
+  /** 一批线路并行预检（最多 PROBE_WAVE 条同时），命中按传入的优先顺序取第一条 */
+  const runWave = async (jobs: Job[]): Promise<Hit | null> => {
+    const settled: Hit[] = [];
+    for (let at = 0; at < jobs.length && left() > 0; at += PROBE_WAVE) {
+      const results = await Promise.all(jobs.slice(at, at + PROBE_WAVE).map(probeOne));
+      settled.push(...results.filter((item): item is Hit => item !== null));
+    }
+    return settled[0] ?? null;
+  };
+
+  /** 都没取到：把「说不清」的按优先顺序再探一次（最多 RETRY_UNKNOWN 条） */
+  const retryUnknown = async (jobs: Job[]): Promise<Hit | null> => {
+    let retried = 0;
+    for (const job of jobs) {
+      if (retried >= RETRY_UNKNOWN || left() <= 0) break;
+      const entry = tried.find((t) => t.sourceName === job.source.name && t.line === job.line.name);
+      if (!entry || entry.reason !== 'unknown') continue;
+      retried += 1;
+      const hit = await probeOne(job);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const pick = ({ job, verdict }: Hit): Omit<CastAlternative, 'tried'> => ({
+    url: job.url,
+    verdict,
+    via: {
+      sourceKey: job.source.key,
+      sourceName: job.source.name,
+      vodName: job.vodName,
+      line: job.line.name,
+      index: ctx.index,
+      count: job.line.urls.length,
+      changedSource: job.changedSource,
+    },
+  });
+
+  // 到别的来源搜同名影片：和查本片线路同时开始，省掉串行等待
+  const currentBase = normalizeBase(ctx.source.url);
+  const others = ctx.title
+    ? ctx.sources.filter((s) => !s.isAdult && normalizeBase(s.url) !== currentBase).slice(0, MAX_ALT_SOURCES)
+    : [];
+  const searchPromise =
+    others.length > 0
+      ? search(others, ctx.title, Math.min(SEARCH_TIMEOUT_MS, left())).catch(() => [] as SameTitleHit[])
+      : Promise.resolve([] as SameTitleHit[]);
+
+  // 1) 同一部片的其它线路
+  if (left() > 0) {
+    const lines = await load(ctx.source, ctx.vodId, left()).catch(() => ({
+      title: ctx.title,
+      year: ctx.year,
+      lines: [] as PlayLine[],
+    }));
+    const jobs = jobsOf(ctx.source, lines.title || ctx.title, lines.lines, false, MAX_ALT_LINES);
+    const hit = (await runWave(jobs)) ?? (await retryUnknown(jobs));
+    if (hit) return { ...pick(hit), tried };
+  }
+
+  // 2) 站内其它来源的同名影片（年份相同的优先）：
+  //    先探每个候选最好的一条线路，都不行再探各自的备用线路
+  if (others.length > 0 && left() > 0) {
+    const found = await searchPromise;
+    if (ctx.year) {
+      found.sort((a, b) => Number(b.year === ctx.year) - Number(a.year === ctx.year));
+    }
+    const candidates = found.slice(0, MAX_ALT_CANDIDATES);
+    const loaded = await Promise.all(
+      candidates.map(async (cand) => ({
+        cand,
+        lines: await load(cand.source, cand.vodId, left()).catch(() => ({
+          title: cand.name,
+          year: cand.year,
+          lines: [] as PlayLine[],
+        })),
+      }))
+    );
+    const perCandidate = loaded.map(({ cand, lines }) =>
+      jobsOf(cand.source, lines.title || cand.name, lines.lines, true, MAX_ALT_LINES_PER_CANDIDATE)
+    );
+    const first = perCandidate.map((jobs) => jobs[0]).filter((job): job is Job => Boolean(job)).slice(0, MAX_ALT_PROBES);
+    const hit =
+      (await runWave(first)) ??
+      (await runWave(perCandidate.flat().filter((job) => !first.includes(job)).slice(0, MAX_ALT_PROBES))) ??
+      (await retryUnknown(perCandidate.flat()));
+    if (hit) return { ...pick(hit), tried };
+  }
+
+  return { tried };
+}
+
+
+/* ───────────── 中转 ───────────── */
 
 /** 读出流的开头几字节用于判断是否为播放列表，其余字节原样保留给后续透传 */
 async function peekBody(
@@ -144,6 +491,31 @@ function childUrlFactory(grant: ReturnType<typeof grantOf>, secret: string) {
   };
 }
 
+/**
+ * 上游 4xx / 5xx：不再把片源的错误页原样透传给播放器（电视端只会显示「无法播放」，
+ * 看不出原因），改成本站的纯文本说明。403 且带地区拒绝文案时说明是片源按地区拒绝。
+ */
+async function relayUpstreamError(response: Response): Promise<Response> {
+  const head = await readBodyHead(response.body, 4096);
+  const region = response.status === 403 && isRegionDeniedText(new TextDecoder('utf-8').decode(head));
+  const status = response.status >= 500 ? 502 : response.status === 401 ? 403 : response.status;
+  const message = region
+    ? '片源 CDN 拒绝了本站服务器所在的地区（region has been denied）。这条直链播不了：请回播放页换线路或来源后重新生成。'
+    : response.status >= 500
+      ? '片源服务器出错，暂时取不到视频。请稍后重试，或回播放页重新生成直链。'
+      : `片源返回 ${response.status}，无法播放。请回播放页换线路或来源后重新生成直链。`;
+  return new NextResponse(message, {
+    status,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+      'X-Cast-Upstream-Status': String(response.status),
+      ...(region ? { 'X-Cast-Reason': 'region' } : {}),
+    },
+  });
+}
+
 export async function handleCastStream(req: Request, pathSegments: string[]): Promise<Response> {
   const params = parseCastRequest(pathSegments, new URL(req.url).searchParams);
   if (!params) return new NextResponse('无效的直链', { status: 400 });
@@ -183,6 +555,7 @@ export async function handleCastStream(req: Request, pathSegments: string[]): Pr
       status: 502,
     });
   }
+  if (response.status >= 400) return relayUpstreamError(response);
 
   // 上游的类型头五花八门（x-mpegURL 大小写不一、text/plain、octet-stream、甚至没有），
   // 只要有可能是文本就先读开头几字节按内容判断

@@ -1,9 +1,37 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@/lib/fetch-utils', () => ({ fetchWithSafeRedirects: vi.fn() }));
+vi.mock('@/lib/fetch-utils', () => {
+  // 与真实实现同语义的进程内 TTL 缓存，测试之间可整体清空
+  const store = new Map<string, { value: unknown; expiresAt: number }>();
+  return {
+    fetchWithSafeRedirects: vi.fn(),
+    fetchUpstream: vi.fn(),
+    getCache: vi.fn(<T,>(key: string): T | undefined => {
+      const hit = store.get(key);
+      if (!hit) return undefined;
+      if (Date.now() > hit.expiresAt) {
+        store.delete(key);
+        return undefined;
+      }
+      return hit.value as T;
+    }),
+    setCache: vi.fn((key: string, value: unknown, ttlMs: number) => {
+      store.set(key, { value, expiresAt: Date.now() + ttlMs });
+    }),
+    __resetCache: () => store.clear(),
+  };
+});
+
+// 换线要查采集站：这里不联网，按用例给固定数据
+vi.mock('@/lib/cms-upstream', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/cms-upstream')>();
+  return { ...actual, fetchPlayLines: vi.fn(), fetchCmsJson: vi.fn() };
+});
 
 import { SESSION_COOKIE, signSession } from '@/lib/auth';
 import { fetchWithSafeRedirects } from '@/lib/fetch-utils';
+import * as fetchUtilsModule from '@/lib/fetch-utils';
+import { fetchCmsJson, fetchPlayLines } from '@/lib/cms-upstream';
 import {
   CAST_LINK_TTL_MS,
   castChildPath,
@@ -14,10 +42,13 @@ import {
   verifyCastRequest,
   type CastRequestParams,
 } from './cast-link';
+import type { CastLinkBlocked, CastLinkOk } from './cast-contract';
 import { handleCastLink, handleCastStream, inferMediaType } from './cast-handlers';
 import { isPlaylistText } from './m3u8';
+import type { SourceConfig } from './types';
 
 const mockedFetch = vi.mocked(fetchWithSafeRedirects);
+const resetUpstreamCache = (fetchUtilsModule as { __resetCache?: () => void }).__resetCache ?? (() => {});
 
 const ORIGIN = 'https://cdn.example.com';
 const MEDIA_URL = `${ORIGIN}/movie/index.m3u8`;
@@ -72,6 +103,11 @@ beforeEach(() => {
   process.env.PASSWORD = 'dev-password';
   delete process.env.PROXY_SECRET;
   mockedFetch.mockReset();
+  vi.mocked(fetchPlayLines).mockReset();
+  // 默认当成「采集站查不到」；需要线路的用例自己覆盖
+  vi.mocked(fetchPlayLines).mockRejectedValue(new Error('站点返回了网页而不是数据接口（可能已停用或被拦截）'));
+  vi.mocked(fetchCmsJson).mockReset();
+  resetUpstreamCache();
 });
 
 afterEach(() => {
@@ -147,16 +183,164 @@ describe('handleCastLink', () => {
 
   it('签发出站内路径、过期时间与标志位', async () => {
     const before = Date.now();
-    const res = await handleCastLink(linkRequest({ url: MEDIA_URL, adFilter: true, ttlHours: 3 }));
+    const res = await handleCastLink(linkRequest({ url: MEDIA_URL, adFilter: true, ttlHours: 3, probe: false }));
     expect(res.status).toBe(200);
     expect(res.headers.get('cache-control')).toBe('no-store');
-    const json = (await res.json()) as { path: string; expiresAt: number; adFilter: boolean };
+    const json = (await res.json()) as { path: string; expiresAt: number; adFilter: boolean; probe: unknown };
     expect(json.path.startsWith('/api/cast/')).toBe(true);
     expect(json.path).toContain('/index.m3u8?');
     expect(json.adFilter).toBe(true);
     expect(json.expiresAt - before).toBeGreaterThanOrEqual(3 * 3600_000 - 1000);
     expect(json.expiresAt - before).toBeLessThanOrEqual(3 * 3600_000 + 1000);
+    expect(json.probe).toBeNull();
     expect(verifyCastRequest(parsePath(json.path)!, castSecret())).toBe('ok');
+  });
+});
+
+/** 上游响应：按状态码 + 正文 + 类型头造一个 Response（206 时带 Content-Range） */
+function upstreamResponse(status: number, body: string, contentType = 'text/plain', extra: Record<string, string> = {}): Response {
+  return new Response(body, {
+    status,
+    headers: { 'content-type': contentType, ...extra },
+  });
+}
+
+const REGION_PAGE =
+  '<html><head><title>403 Forbidden</title></head><body><h1>The region has been denied</h1></body></html>';
+
+const FFZY: SourceConfig = { key: 'env_0', name: '非凡资源', url: 'http://cj.ffzyapi.com/api.php/provide/vod' };
+const LZ: SourceConfig = { key: 'env_1', name: '量子资源', url: 'https://cj.lziapi.com/api.php/provide/vod' };
+
+describe('handleCastLink 预检', () => {
+  it('服务器能取到（200 + 播放列表）→ 签发，并带上预检结果', async () => {
+    mockedFetch.mockResolvedValue({
+      res: upstreamResponse(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\na/index.m3u8\n', 'application/vnd.apple.mpegurl'),
+      finalUrl: MEDIA_URL,
+    });
+    const res = await handleCastLink(linkRequest({ url: MEDIA_URL }));
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as CastLinkOk;
+    expect(json.path).toContain('/index.m3u8?');
+    expect(json.probe).toMatchObject({ verdict: 'ok', playlist: 'master', status: 200 });
+    // 预检用和中转一样的请求头，不带 cookie
+    const [calledUrl, init] = mockedFetch.mock.calls[0];
+    expect(calledUrl).toBe(MEDIA_URL);
+    expect(upstreamHeaders(init)).toMatchObject({ 'User-Agent': expect.any(String), Accept: '*/*', Range: 'bytes=0-4095' });
+    expect(upstreamHeaders(init).cookie).toBeUndefined();
+    expect(upstreamHeaders(init).Cookie).toBeUndefined();
+  });
+
+  it('片源按地区拒绝（403 + region has been denied）、没带影片信息 → 不可投，说明原因，不签发', async () => {
+    mockedFetch.mockResolvedValue({
+      res: upstreamResponse(403, REGION_PAGE, 'text/html'),
+      finalUrl: MEDIA_URL,
+    });
+    const res = await handleCastLink(linkRequest({ url: MEDIA_URL }));
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as CastLinkBlocked;
+    expect(json).toMatchObject({ castable: false, reason: 'region', searched: false });
+    expect(json.message).toContain('地区');
+    expect(json.tried).toEqual([{ sourceName: '', line: '', reason: 'region', status: 403 }]);
+    expect('path' in json).toBe(false);
+  });
+
+  it('预检说不清（超时 / 连接失败）→ 照常签发并标注 unknown', async () => {
+    const timeout = new Error('The operation was aborted due to timeout');
+    timeout.name = 'TimeoutError';
+    mockedFetch.mockRejectedValueOnce(timeout);
+    const res = await handleCastLink(linkRequest({ url: MEDIA_URL }));
+    const json = (await res.json()) as CastLinkOk;
+    expect(json.path).toContain('/index.m3u8?');
+    expect(json.probe).toMatchObject({ verdict: 'unknown', status: null, detail: 'timeout' });
+  });
+
+  it('地区拒绝、同一部片还有别的线路 → 签那条服务器能取到的，并说明换了线路', async () => {
+    const denied = `${ORIGIN}/vip/a/index.m3u8`;
+    const good = `${ORIGIN}/share/b/index.m3u8`;
+    const webpage = `${ORIGIN}/play/c.html`;
+    mockedFetch.mockImplementation(async (url: string) => {
+      if (url === good) return { res: upstreamResponse(200, '#EXTM3U\n#EXTINF:1,\n1.ts\n', 'application/octet-stream'), finalUrl: url };
+      if (url === webpage) return { res: upstreamResponse(200, '<!doctype html><html><body>x</body></html>', 'text/html'), finalUrl: url };
+      return { res: upstreamResponse(403, REGION_PAGE, 'text/html'), finalUrl: url };
+    });
+    vi.mocked(fetchPlayLines).mockResolvedValue({
+      title: '暴力之夜2',
+      year: '2026',
+      lines: [
+        { name: 'feifan', urls: [denied] },
+        { name: 'ffm3u8', urls: [webpage] },
+        { name: '备份', urls: [good] },
+      ],
+    });
+    const res = await handleCastLink(
+      linkRequest({ url: denied, source: FFZY, vodId: '100737', index: 0, title: '暴力之夜2', year: '2026', sources: [FFZY, LZ] })
+    );
+    const json = (await res.json()) as CastLinkOk;
+    expect(json.url).toBe(good);
+    expect(verifyCastRequest(parsePath(json.path)!, castSecret())).toBe('ok');
+    expect(parsePath(json.path)?.url).toBe(good);
+    expect(json.via).toMatchObject({ sourceName: '非凡资源', changedSource: false, line: '备份', index: 0, count: 1 });
+  });
+
+  it('同一部片的线路都不行 → 去别的来源找同名影片，签能取到的那条', async () => {
+    const denied = `${ORIGIN}/vip/a/index.m3u8`;
+    const lzGood = 'https://v.lz.example.com/movie/1/index.m3u8';
+    mockedFetch.mockImplementation(async (url: string) => {
+      if (url === lzGood) return { res: upstreamResponse(200, '#EXTM3U\n#EXTINF:1,\n1.ts\n'), finalUrl: url };
+      return { res: upstreamResponse(403, REGION_PAGE, 'text/html'), finalUrl: url };
+    });
+    vi.mocked(fetchPlayLines).mockImplementation(async (source) => {
+      if (source.key === 'env_0') return { title: '暴力之夜2', year: '2026', lines: [{ name: 'feifan', urls: [denied] }] };
+      return { title: '暴力之夜2', year: '2026', lines: [{ name: 'lzm3u8', urls: [lzGood] }] };
+    });
+    vi.mocked(fetchCmsJson).mockResolvedValue({
+      list: [
+        { vod_id: 9, vod_name: '暴力之夜2', vod_year: '2026', type_name: '动作片' },
+        { vod_id: 8, vod_name: '暴力之夜', vod_year: '2025', type_name: '动作片' },
+      ],
+    });
+    const res = await handleCastLink(
+      linkRequest({ url: denied, source: FFZY, vodId: '100737', index: 0, title: '暴力之夜2', year: '2026', sources: [FFZY, LZ] })
+    );
+    const json = (await res.json()) as CastLinkOk;
+    expect(json.url).toBe(lzGood);
+    expect(json.via).toMatchObject({ sourceName: '量子资源', sourceKey: 'env_1', changedSource: true, line: 'lzm3u8' });
+  });
+
+  it('所有线路和来源都不行 → 不可投，列出试过的每一条', async () => {
+    const denied = `${ORIGIN}/vip/a/index.m3u8`;
+    const alt = `${ORIGIN}/share/b/index.m3u8`;
+    const lzUrl = 'https://v.lz.example.com/movie/1/index.m3u8';
+    mockedFetch.mockImplementation(async (url: string) => {
+      if (url === lzUrl) throw new Error('ECONNRESET');
+      return { res: upstreamResponse(403, REGION_PAGE, 'text/html'), finalUrl: url };
+    });
+    vi.mocked(fetchPlayLines).mockImplementation(async (source) =>
+      source.key === 'env_0'
+        ? { title: '暴力之夜2', year: '2026', lines: [{ name: 'feifan', urls: [denied] }, { name: 'ffm3u8', urls: [alt] }] }
+        : { title: '暴力之夜2', year: '2026', lines: [{ name: 'lzm3u8', urls: [lzUrl] }] }
+    );
+    vi.mocked(fetchCmsJson).mockResolvedValue({ list: [{ vod_id: 9, vod_name: '暴力之夜2', vod_year: '2026' }] });
+    const res = await handleCastLink(
+      linkRequest({ url: denied, source: FFZY, vodId: '100737', index: 0, title: '暴力之夜2', year: '2026', sources: [FFZY, LZ] })
+    );
+    const json = (await res.json()) as CastLinkBlocked;
+    expect(json).toMatchObject({ castable: false, reason: 'region', searched: true });
+    expect(json.tried).toEqual([
+      { sourceName: '非凡资源', line: '', reason: 'region', status: 403 },
+      { sourceName: '非凡资源', line: 'ffm3u8', reason: 'region', status: 403 },
+      { sourceName: '量子资源', line: 'lzm3u8', reason: 'unknown', status: null },
+    ]);
+  });
+
+  it('上下文齐全但采集站都查不到（不联网）→ 不可投，searched 为真', async () => {
+    mockedFetch.mockResolvedValue({ res: upstreamResponse(404, 'Not Found'), finalUrl: MEDIA_URL });
+    const res = await handleCastLink(
+      linkRequest({ url: MEDIA_URL, source: FFZY, vodId: '100737', index: 0, title: '暴力之夜2', sources: [FFZY, LZ] })
+    );
+    const json = (await res.json()) as CastLinkBlocked;
+    expect(json).toMatchObject({ castable: false, reason: 'gone', searched: true });
+    expect(json.tried).toHaveLength(1);
   });
 });
 
@@ -313,6 +497,35 @@ describe('handleCastStream', () => {
     mockedFetch.mockRejectedValueOnce(new Error('boom'));
     expect((await run(path)).status).toBe(502);
     expect(mockedFetch).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('handleCastStream 上游出错', () => {
+  it('片源 403（地区拒绝页）→ 不透传错误页，返回本站纯文本 403', async () => {
+    mockedFetch.mockResolvedValue({ res: upstreamResponse(403, REGION_PAGE, 'text/html'), finalUrl: MEDIA_URL });
+    const res = await run(createCastGrant(MEDIA_URL).path);
+    expect(res.status).toBe(403);
+    expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+    expect(res.headers.get('x-cast-upstream-status')).toBe('403');
+    expect(res.headers.get('x-cast-reason')).toBe('region');
+    const text = await res.text();
+    expect(text).toContain('地区');
+    expect(text).not.toContain('<html');
+  });
+
+  it('片源 404 → 404 纯文本；5xx → 502；401 → 403', async () => {
+    mockedFetch.mockResolvedValue({ res: upstreamResponse(404, 'Not Found'), finalUrl: MEDIA_URL });
+    const gone = await run(createCastGrant(MEDIA_URL).path);
+    expect(gone.status).toBe(404);
+    expect(await gone.text()).toContain('404');
+
+    mockedFetch.mockResolvedValue({ res: upstreamResponse(503, 'Service Unavailable'), finalUrl: MEDIA_URL });
+    const bad = await run(createCastGrant(MEDIA_URL).path);
+    expect(bad.status).toBe(502);
+    expect(bad.headers.get('x-cast-upstream-status')).toBe('503');
+
+    mockedFetch.mockResolvedValue({ res: upstreamResponse(401, 'Unauthorized'), finalUrl: MEDIA_URL });
+    expect((await run(createCastGrant(MEDIA_URL).path)).status).toBe(403);
   });
 });
 

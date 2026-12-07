@@ -1,7 +1,8 @@
-import { cmsRequestHeaders, parseSearchList } from './cms-parser';
+import { cmsRequestHeaders, parsePlayLines, parseSearchList } from './cms-parser';
 import { parseCmsCategories } from './cms-library';
 import { fetchUpstream } from './fetch-utils';
 import { checkUpstreamAllowed } from './ssrf';
+import type { PlayLine } from './cms-parser';
 import type { CmsCategory, SearchResultItem, SourceConfig } from './types';
 
 /**
@@ -211,6 +212,33 @@ export async function fetchVodPage(
   const rawPageCount = parseInt(String(data.pagecount ?? '1'), 10);
   const page = Math.max(1, parseInt(String(params.pg ?? data.page ?? 1), 10) || 1);
   return { items, page, pageCount: Number.isFinite(rawPageCount) ? Math.max(1, rawPageCount) : 1 };
+}
+
+export interface CmsPlayLines {
+  title: string;
+  year: string;
+  lines: PlayLine[];
+}
+
+/**
+ * 某部片在一个源上的全部播放线路（投屏「当前线路不可投时换线」要用）。
+ * 和 /api/detail 取的是同一个接口，但不抓网页兜底：拿不到就当没有替代线路。
+ */
+export async function fetchPlayLines(source: SourceConfig, vodId: string, signal: AbortSignal): Promise<CmsPlayLines> {
+  await ensureSourceAllowed(source);
+  if (!/^[\w-]+$/.test(vodId)) throw new Error('无效的影片 ID');
+  const data = (await fetchCmsJson(cmsApiUrl(source, { ids: vodId }), signal)) as CmsListPage;
+  const first = Array.isArray(data.list) ? data.list[0] : undefined;
+  const vod = first && typeof first === 'object' ? (first as Record<string, unknown>) : undefined;
+  if (!vod) throw new Error('未找到播放资源');
+  return {
+    title: typeof vod.vod_name === 'string' ? vod.vod_name : '',
+    year: typeof vod.vod_year === 'string' ? vod.vod_year : '',
+    lines: parsePlayLines(
+      typeof vod.vod_play_url === 'string' ? vod.vod_play_url : '',
+      typeof vod.vod_play_from === 'string' ? vod.vod_play_from : ''
+    ),
+  };
 }
 
 export function errorMessage(err: unknown): string {

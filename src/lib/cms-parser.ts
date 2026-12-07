@@ -100,6 +100,37 @@ export function extractEpisodesFromPlayUrl(playUrl: string): string[] {
   return groups.find((eps) => eps.some((url) => url.includes('.m3u8'))) ?? groups[0];
 }
 
+/** 一条播放线路：线路名（vod_play_from）+ 这一集到最后一集的地址 */
+export interface PlayLine {
+  name: string;
+  urls: string[];
+}
+
+/**
+ * vod_play_url（线路1$$$线路2，每路 集名$地址#集名$地址）与 vod_play_from（线路名$$$线路名）
+ * → 全部线路。投屏换线时需要知道「这一集还有哪些线路」，extractEpisodesFromPlayUrl 只留一条不够用。
+ */
+export function parsePlayLines(playUrl: string, playFrom?: string): PlayLine[] {
+  if (!playUrl) return [];
+  const names = (playFrom || '').split('$$$');
+  return playUrl
+    .split('$$$')
+    .map((group, index) => ({
+      name: (names[index] || '').trim() || `线路${index + 1}`,
+      urls: group
+        .split('#')
+        .map((episode) => {
+          const text = episode.trim();
+          const dollar = text.indexOf('$');
+          // 有的接口直接给裸地址（没有「集名$」）
+          const address = dollar >= 0 ? text.slice(dollar + 1).trim() : text;
+          return /^https?:\/\//i.test(address) ? address : '';
+        })
+        .filter(Boolean),
+    }))
+    .filter((line) => line.urls.length > 0);
+}
+
 /** 从简介文本中兜底提取 m3u8 链接 */
 export function extractM3u8FromText(text: string): string[] {
   if (!text) return [];

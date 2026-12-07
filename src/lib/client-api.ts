@@ -1,6 +1,7 @@
 'use client';
 
 import type { SearchResponse, SearchStreamEvent, SourceSearchOutcome, VideoDetail, DoubanResponse, BangumiCalendarResponse, AuthStatusResponse, SourceConfig, SearchResultItem, LivePlaylistResponse, LiveEpgResponse, SourceListPayload, QualityProbeItem, QualityProbeResult, LibraryCategoriesResponse, LibraryResponse, RecommendResponse, HomeRowKey } from './types';
+import type { CastLinkRequest, CastLinkResponse } from './cast-contract';
 
 /**
  * 客户端 API 封装。401 时触发全局事件打开登录框，
@@ -119,25 +120,29 @@ export const api = {
 
   /**
    * 把一条片源地址签成限时「投屏直链」（见 lib/cast-link.ts）。
-   * 返回的是站内路径，调用方按 window.location.origin 补成完整地址。
+   * 服务端先预检「本站能不能取到这条线路」：能取到（或说不清）就返回 path，
+   * 调用方按 window.location.origin 补成完整地址；确定取不到时返回 castable:false
+   * 和原因（带了影片信息时服务端已自动找过替代线路，找到则直接签替代地址并带 via）。
    */
-  castLink: (url: string, opts: { adFilter?: boolean; ttlHours?: number; signal?: AbortSignal } = {}) =>
-    request<{ path: string; expiresAt: number; adFilter: boolean }>('/api/cast/link', {
+  castLink: (url: string, opts: Omit<CastLinkRequest, 'url'> & { signal?: AbortSignal } = {}) => {
+    const { signal, ...payload } = opts;
+    return request<CastLinkResponse>('/api/cast/link', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, adFilter: opts.adFilter, ttlHours: opts.ttlHours }),
-      signal: opts.signal,
-    }),
+      body: JSON.stringify({ url, ...payload }),
+      signal,
+    });
+  },
 
   /**
    * 用电视端遥控配对拿到的登录票据换会话 cookie（单次有效，120 秒内）。
    * 成功即已登录；失败抛 ApiError。
    */
-  loginWithTicket: (ticket: string) =>
+  loginWithTicket: (ticket: string, code: string) =>
     request<{ success: boolean }>('/api/auth/ticket', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ticket }),
+      body: JSON.stringify({ code, ticket }),
     }),
 
   /**

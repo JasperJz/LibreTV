@@ -545,6 +545,18 @@ function WatchContent() {
           episodeLabel={
             episodes.length > 0 ? `第 ${currentIndex + 1}/${episodes.length} 集` : source.name
           }
+          source={source}
+          vodId={vodId}
+          index={currentIndex}
+          year={detailQuery.data?.videoInfo?.year}
+          onSwitchSource={
+            vodId
+              ? () => {
+                  setCastOpen(false);
+                  setSwitchOpen(true);
+                }
+              : undefined
+          }
           onClose={() => setCastOpen(false)}
         />
       )}

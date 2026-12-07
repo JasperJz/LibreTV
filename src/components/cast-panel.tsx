@@ -4,6 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '@/lib/client-api';
 import { cn } from '@/lib/utils';
 import { useAppStore } from '@/lib/store';
+import { CAST_BLOCK_INFO } from '@/lib/cast-contract';
+import type { CastLinkBlocked, CastLinkOk, CastProbeVerdict } from '@/lib/cast-contract';
+import type { SourceConfig } from '@/lib/types';
+import { useQuerySources } from './use-query-sources';
 import { useToast } from './toast';
 import { useFocusTrap } from './use-focus-trap';
 import { QrCode } from './qr-code';
@@ -16,15 +20,13 @@ import { Icon } from './icon';
  *    但部分源校验 Referer / UA，电视端可能打不开；
  *  - 中转：本站签发的限时地址，由本站补浏览器标识、按需过滤广告分片，
  *    子清单 / 密钥 / 分片全部跟随签名，不依赖 cookie。
+ *    签发前服务端会预检「本站能不能取到这条线路」，取不到就说明原因并自动换线。
  */
 
 type Mode = 'relay' | 'direct';
 
-interface RelayLink {
-  path: string;
-  expiresAt: number;
-  adFilter: boolean;
-}
+/** 预检 + 自动换线可能要十几秒；超过这个时间换一句更具体的等待文案 */
+const SLOW_AFTER_MS = 3000;
 
 function formatTime(ms: number): string {
   const d = new Date(ms);
@@ -36,25 +38,46 @@ function isVideoUrl(url: string): boolean {
   return /\.(m3u8|mp4|mkv|flv|ts)([?#]|$)/i.test(url);
 }
 
+function reasonLabel(reason: CastProbeVerdict['verdict']): string {
+  if (reason === 'ok') return '可用';
+  if (reason === 'unknown') return '未确认（超时 / 连接失败）';
+  return CAST_BLOCK_INFO[reason].label;
+}
+
 export function CastPanel({
   url,
   title,
   episodeLabel,
+  source,
+  vodId,
+  index,
+  year,
+  onSwitchSource,
   onClose,
 }: {
   /** 当前这一集的原始播放地址 */
   url: string;
   title: string;
   episodeLabel: string;
+  /** 下面这些用于「当前线路投不了时自动换线」；不带就只预检不换线 */
+  source?: SourceConfig | null;
+  vodId?: string;
+  index?: number;
+  year?: string;
+  /** 面板里点「换线路 / 来源」时调用（通常是关掉面板、打开切换资源弹窗） */
+  onSwitchSource?: () => void;
   onClose: () => void;
 }) {
   const adFilter = useAppStore((s) => s.adFilter);
+  const { querySources } = useQuerySources();
   const { toast } = useToast();
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [mode, setMode] = useState<Mode>('relay');
-  const [relay, setRelay] = useState<RelayLink | null>(null);
+  const [relay, setRelay] = useState<CastLinkOk | null>(null);
+  const [blocked, setBlocked] = useState<CastLinkBlocked | null>(null);
   const [loading, setLoading] = useState(true);
+  const [slow, setSlow] = useState(false);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
 
@@ -77,13 +100,40 @@ export function CastPanel({
     };
   }, [onClose]);
 
+  useEffect(() => {
+    if (!loading) {
+      setSlow(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlow(true), SLOW_AFTER_MS);
+    return () => window.clearTimeout(timer);
+  }, [loading]);
+
+  const canSwitch = Boolean(source && vodId);
+  const sources = useMemo(() => (canSwitch ? querySources : []), [canSwitch, querySources]);
+
   const sign = useCallback(
     async (signal?: AbortSignal) => {
       setLoading(true);
       setError('');
       try {
-        const link = await api.castLink(url, { adFilter, signal });
-        setRelay(link);
+        const link = await api.castLink(url, {
+          adFilter,
+          signal,
+          ...(canSwitch
+            ? { source: source!, vodId: vodId!, index, title, year: year || undefined, sources }
+            : {}),
+        });
+        if ('path' in link) {
+          setRelay(link);
+          setBlocked(null);
+          if (link.via?.changedSource) {
+            toast(`这条线路投不了，已换成「${link.via.sourceName}」的线路`, 'info');
+          }
+        } else {
+          setRelay(null);
+          setBlocked(link);
+        }
       } catch (err) {
         if (signal?.aborted) return;
         setError(err instanceof Error ? err.message : '生成直链失败');
@@ -91,7 +141,7 @@ export function CastPanel({
         if (!signal?.aborted) setLoading(false);
       }
     },
-    [url, adFilter]
+    [url, adFilter, canSwitch, source, vodId, index, title, year, sources, toast]
   );
 
   useEffect(() => {
@@ -131,6 +181,9 @@ export function CastPanel({
   };
 
   const directIsVideo = isVideoUrl(url);
+  const via = relay?.via;
+  const unconfirmed = relay?.probe?.verdict === 'unknown';
+  const otherLines = blocked ? blocked.tried.slice(1) : [];
 
   return (
     <div
@@ -176,16 +229,14 @@ export function CastPanel({
               onClick={() => setMode('relay')}
               className={cn(
                 'text-left rounded-lg border p-3 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50',
-                mode === 'relay'
-                  ? 'border-accent bg-accent/10'
-                  : 'border-line bg-card hover:bg-hover'
+                mode === 'relay' ? 'border-accent bg-accent/10' : 'border-line bg-card hover:bg-hover'
               )}
             >
               <div className={cn('text-sm font-medium', mode === 'relay' ? 'text-accent' : 'text-content')}>
                 中转直链
               </div>
               <div className="mt-0.5 text-[11px] text-faint leading-relaxed">
-                本站补浏览器标识、过滤广告分片。电视、盒子、手机浏览器投屏优先用它。
+                本站先确认能取到这条线路，再签发直链；投不了会自动换线路。电视、盒子、手机浏览器投屏优先用它。
               </div>
             </button>
             <button
@@ -195,23 +246,23 @@ export function CastPanel({
               onClick={() => setMode('direct')}
               className={cn(
                 'text-left rounded-lg border p-3 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50',
-                mode === 'direct'
-                  ? 'border-accent bg-accent/10'
-                  : 'border-line bg-card hover:bg-hover'
+                mode === 'direct' ? 'border-accent bg-accent/10' : 'border-line bg-card hover:bg-hover'
               )}
             >
               <div className={cn('text-sm font-medium', mode === 'direct' ? 'text-accent' : 'text-content')}>
                 原始直链
               </div>
               <div className="mt-0.5 text-[11px] text-faint leading-relaxed">
-                片源原地址，视频不经过本站服务器。校验来源的片源在电视端可能打不开。
+                片源原地址，视频不经过本站服务器。校验来源、按地区限制的片源在你那边可能也打不开。
               </div>
             </button>
           </div>
 
-          <div className="mt-3 p-3 bg-card rounded-lg">
+          <div className="mt-3 p-3 bg-card rounded-lg" data-testid="cast-result">
             {mode === 'relay' && loading ? (
-              <p className="text-sm text-muted py-6 text-center">正在生成直链...</p>
+              <p className="text-sm text-muted py-6 text-center" role="status">
+                {slow ? '这条线路可能投不了，正在找同一集的其它线路 / 来源…' : '正在确认这条线路能不能投...'}
+              </p>
             ) : mode === 'relay' && error ? (
               <div className="py-4 text-center">
                 <p className="text-sm text-danger">{error}</p>
@@ -219,9 +270,56 @@ export function CastPanel({
                   重试
                 </button>
               </div>
+            ) : mode === 'relay' && blocked ? (
+              <div className="py-2" data-testid="cast-blocked">
+                <p className="text-sm font-medium text-danger">{blocked.label}</p>
+                <p className="mt-1 text-sm text-muted leading-relaxed">{blocked.message}</p>
+                {blocked.searched && blocked.tried.length > 1 && (
+                  <ul className="mt-2 space-y-0.5 text-xs text-faint">
+                    {otherLines.map((t, i) => (
+                      <li key={i}>
+                        · {t.sourceName} · {t.line}：{reasonLabel(t.reason)}
+                      </li>
+                    ))}
+                    <li className="pt-1 text-muted">
+                      已自动试过 {blocked.tried.length - 1} 条其它线路 / 来源，本站服务器都取不到。
+                    </li>
+                  </ul>
+                )}
+                {!blocked.searched && (
+                  <p className="mt-2 text-xs text-faint">
+                    没带影片信息，没法自动换线。请回播放页点「切换资源」。
+                  </p>
+                )}
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {onSwitchSource && (
+                    <button type="button" className="btn-primary btn-sm" onClick={onSwitchSource}>
+                      换线路 / 来源
+                    </button>
+                  )}
+                  <button type="button" className="btn-ghost btn-sm" onClick={() => void sign()}>
+                    重新检查
+                  </button>
+                </div>
+              </div>
             ) : (
               <div className="flex flex-col sm:flex-row gap-4">
                 <div className="min-w-0 flex-1">
+                  {via && (
+                    <p
+                      className="mb-2 rounded-md bg-accent/10 text-accent text-xs px-2.5 py-2 leading-relaxed"
+                      data-testid="cast-via"
+                    >
+                      原线路投不了，已换成「{via.sourceName}」的线路「{via.line}」
+                      {via.vodName && via.vodName !== title ? `（${via.vodName}）` : ''}
+                      {via.count > 1 ? `，第 ${via.index + 1}/${via.count} 集` : ''}。
+                    </p>
+                  )}
+                  {mode === 'relay' && unconfirmed && (
+                    <p className="mb-2 rounded-md bg-hover text-muted text-xs px-2.5 py-2 leading-relaxed">
+                      没能确认本站能否取到这条线路（检查超时或连接失败），直链已照常生成；播不了请换线路或来源。
+                    </p>
+                  )}
                   <label className="block text-[11px] text-faint mb-1" htmlFor="cast-link-input">
                     播放地址{mode === 'relay' ? '（以 .m3u8 结尾，便于播放器识别）' : ''}
                   </label>
@@ -262,6 +360,8 @@ export function CastPanel({
                         {directIsVideo
                           ? '直接把这个地址交给播放器或投屏工具即可。'
                           : '这个地址不是常见的视频后缀，部分播放器可能不认，可改用中转直链。'}
+                        {blocked?.reason === 'region' &&
+                          '这条片源按地区限制，你的网络和本站服务器不同，直链可能能播，也可能一样被拒。'}
                       </>
                     )}
                   </p>
@@ -298,6 +398,16 @@ export function CastPanel({
               <p className="px-3 pb-3 leading-relaxed">
                 选「打开网络串流」或「播放链接」，粘贴中转直链即可。TVBox 用户可直接在设置里导出本站订阅。
               </p>
+            </details>
+            <details className="rounded-lg border border-line bg-card">
+              <summary className="cursor-pointer select-none px-3 py-2.5 font-medium text-content list-none">
+                播不了怎么排查
+              </summary>
+              <ul className="px-3 pb-3 space-y-1 leading-relaxed">
+                <li>· 直链打开是 403：多半是片源 CDN 按地区拒绝（页面写着 region has been denied）。换线路或来源，面板会自动挑本站能取到的那条。</li>
+                <li>· 直链打开是 404：地址已失效或被片源隐藏，同样换线路 / 来源。</li>
+                <li>· 搜不到设备：手机和投影仪要在同一个 Wi-Fi，路由器别开 AP 隔离，2.4G 和 5G 要能互通。</li>
+              </ul>
             </details>
             <details className="rounded-lg border border-line bg-card">
               <summary className="cursor-pointer select-none px-3 py-2.5 font-medium text-content list-none">
