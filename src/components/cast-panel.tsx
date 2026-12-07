@@ -80,6 +80,8 @@ export function CastPanel({
   const [slow, setSlow] = useState(false);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
+  /** 原线路「说不清」时，在后台找一条确定能取到的线路 */
+  const [upgrading, setUpgrading] = useState(false);
 
   useFocusTrap(true, panelRef);
 
@@ -150,6 +152,46 @@ export function CastPanel({
     return () => controller.abort();
   }, [sign]);
 
+  // 原线路「说不清」（检查超时）时：先把未确认的直链给用户，再在后台找一条确定能取到的线路。
+  // 实测有 CDN 对 3 秒的预检不回应、对正式请求却回 403，所以这一步值得做
+  const upgrade = useCallback(
+    async (signal: AbortSignal) => {
+      setUpgrading(true);
+      try {
+        const link = await api.castLink(url, {
+          adFilter,
+          signal,
+          upgrade: true,
+          ...(canSwitch
+            ? { source: source!, vodId: vodId!, index, title, year: year || undefined, sources }
+            : {}),
+        });
+        if (signal.aborted || !('path' in link) || link.probe?.verdict !== 'ok') return;
+        setRelay(link);
+        if (link.via) {
+          toast(
+            link.via.changedSource
+              ? `原线路没能确认可投，已换成「${link.via.sourceName}」的线路`
+              : `原线路没能确认可投，已换成本来源的线路「${link.via.line}」`,
+            'info'
+          );
+        }
+      } catch {
+        // 后台这一步失败就算了，保留先签出来的那条
+      } finally {
+        if (!signal.aborted) setUpgrading(false);
+      }
+    },
+    [url, adFilter, canSwitch, source, vodId, index, title, year, sources, toast]
+  );
+
+  useEffect(() => {
+    if (!relay || relay.probe?.verdict !== 'unknown' || !canSwitch) return;
+    const controller = new AbortController();
+    void upgrade(controller.signal);
+    return () => controller.abort();
+  }, [relay, canSwitch, upgrade]);
+
   const origin = typeof window === 'undefined' ? '' : window.location.origin;
   const current = useMemo(
     () => (mode === 'relay' ? (relay ? `${origin}${relay.path}` : '') : url),
@@ -182,7 +224,7 @@ export function CastPanel({
 
   const directIsVideo = isVideoUrl(url);
   const via = relay?.via;
-  const unconfirmed = relay?.probe?.verdict === 'unknown';
+  const unconfirmed = relay?.probe?.verdict === 'unknown' && !via;
   const otherLines = blocked ? blocked.tried.slice(1) : [];
 
   return (
@@ -310,14 +352,22 @@ export function CastPanel({
                       className="mb-2 rounded-md bg-accent/10 text-accent text-xs px-2.5 py-2 leading-relaxed"
                       data-testid="cast-via"
                     >
-                      原线路投不了，已换成「{via.sourceName}」的线路「{via.line}」
+                      原线路{via.unconfirmed ? '没能确认可投' : '投不了'}，已换成「{via.sourceName}」的线路「{via.line}」
                       {via.vodName && via.vodName !== title ? `（${via.vodName}）` : ''}
                       {via.count > 1 ? `，第 ${via.index + 1}/${via.count} 集` : ''}。
                     </p>
                   )}
                   {mode === 'relay' && unconfirmed && (
-                    <p className="mb-2 rounded-md bg-hover text-muted text-xs px-2.5 py-2 leading-relaxed">
-                      没能确认本站能否取到这条线路（检查超时或连接失败），直链已照常生成；播不了请换线路或来源。
+                    <p
+                      className="mb-2 rounded-md bg-hover text-muted text-xs px-2.5 py-2 leading-relaxed"
+                      data-testid="cast-unconfirmed"
+                      role="status"
+                    >
+                      {!canSwitch
+                        ? '没能确认本站能否取到这条线路（检查超时或连接失败），直链已照常生成；播不了请换线路或来源。'
+                        : upgrading
+                          ? '没能确认本站能否取到这条线路（检查超时），直链已照常生成；正在后台找一条确定能取到的线路…'
+                          : '没能确认本站能否取到这条线路（检查超时），也没找到确定能取到的替代线路；播不了请换线路或来源。'}
                     </p>
                   )}
                   <label className="block text-[11px] text-faint mb-1" htmlFor="cast-link-input">

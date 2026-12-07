@@ -254,6 +254,54 @@ describe('handleCastLink 预检', () => {
     expect(json.probe).toMatchObject({ verdict: 'unknown', status: null, detail: 'timeout' });
   });
 
+  it('说不清 + upgrade：找到确定能取到的线路才换，via 标注 unconfirmed', async () => {
+    const slow = `${ORIGIN}/vip/a/index.m3u8`;
+    const good = `${ORIGIN}/share/b/index.m3u8`;
+    mockedFetch.mockImplementation(async (url: string) => {
+      if (url === good) {
+        return { res: upstreamResponse(200, '#EXTM3U\n#EXTINF:1,\n1.ts\n', 'application/octet-stream'), finalUrl: url };
+      }
+      throw new Error('ECONNRESET');
+    });
+    vi.mocked(fetchPlayLines).mockResolvedValue({
+      title: '暴力之夜2',
+      year: '2026',
+      lines: [
+        { name: 'feifan', urls: [slow] },
+        { name: '备份', urls: [good] },
+      ],
+    });
+    const res = await handleCastLink(
+      linkRequest({ url: slow, upgrade: true, source: FFZY, vodId: '100737', index: 0, title: '暴力之夜2', sources: [FFZY] })
+    );
+    const json = (await res.json()) as CastLinkOk;
+    expect(json.url).toBe(good);
+    expect(json.probe).toMatchObject({ verdict: 'ok' });
+    expect(json.via).toMatchObject({ sourceName: '非凡资源', line: '备份', changedSource: false, unconfirmed: true });
+  });
+
+  it('说不清 + upgrade：替代线路也都说不清 → 仍签原地址，不换成没把握的', async () => {
+    const slow = `${ORIGIN}/vip/a/index.m3u8`;
+    const other = `${ORIGIN}/share/b/index.m3u8`;
+    mockedFetch.mockRejectedValue(new Error('ECONNRESET'));
+    vi.mocked(fetchPlayLines).mockResolvedValue({
+      title: '暴力之夜2',
+      year: '2026',
+      lines: [
+        { name: 'feifan', urls: [slow] },
+        { name: 'ffm3u8', urls: [other] },
+      ],
+    });
+    vi.mocked(fetchCmsJson).mockResolvedValue({ list: [] });
+    const res = await handleCastLink(
+      linkRequest({ url: slow, upgrade: true, source: FFZY, vodId: '100737', index: 0, title: '暴力之夜2', sources: [FFZY, LZ] })
+    );
+    const json = (await res.json()) as CastLinkOk;
+    expect(json.url).toBe(slow);
+    expect(json.probe).toMatchObject({ verdict: 'unknown' });
+    expect(json.via).toBeUndefined();
+  });
+
   it('地区拒绝、同一部片还有别的线路 → 签那条服务器能取到的，并说明换了线路', async () => {
     const denied = `${ORIGIN}/vip/a/index.m3u8`;
     const good = `${ORIGIN}/share/b/index.m3u8`;
@@ -489,14 +537,50 @@ describe('handleCastStream', () => {
     expect(mockedFetch).not.toHaveBeenCalled();
   });
 
-  it('上游 SSRF 拒绝 → 403；上游失败重试一次后 → 502', async () => {
+  it('上游 SSRF 拒绝 → 403；分片失败重试一次；播放列表只试一次、给足 20 秒后 → 502 纯文本', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
     const { path } = createCastGrant(MEDIA_URL);
     mockedFetch.mockRejectedValueOnce(new Error('目标地址被拒绝'));
     expect((await run(path)).status).toBe(403);
     expect(mockedFetch).toHaveBeenCalledTimes(1);
+
+    // 分片：第一次失败、第二次成功 → 200（确实重试了），每次 8 秒
+    const segUrl = `${ORIGIN}/movie/seg1.ts`;
+    const { path: segPath } = createCastGrant(segUrl);
     mockedFetch.mockRejectedValueOnce(new Error('boom'));
-    expect((await run(path)).status).toBe(502);
+    mockedFetch.mockResolvedValueOnce({ res: upstreamResponse(200, 'x', 'video/mp2t'), finalUrl: segUrl });
+    expect((await run(segPath)).status).toBe(200);
     expect(mockedFetch).toHaveBeenCalledTimes(3);
+    expect(timeoutSpy).toHaveBeenLastCalledWith(8000);
+
+    // 播放列表：连接层面的瞬时失败（实测金鹰的 CDN 偶尔连不上）再试一次就成功
+    mockedFetch.mockRejectedValueOnce(
+      new Error('上游请求失败: UND_ERR_CONNECT_TIMEOUT Connect Timeout Error (attempted addresses: 203.0.113.7:443, timeout: 10000ms)')
+    );
+    mockedFetch.mockResolvedValueOnce({
+      res: upstreamResponse(200, '#EXTM3U\n#EXTINF:1,\n1.ts\n', 'application/vnd.apple.mpegurl'),
+      finalUrl: MEDIA_URL,
+    });
+    expect((await run(path)).status).toBe(200);
+    expect(mockedFetch).toHaveBeenCalledTimes(5);
+
+    // 播放列表读超时：一次给足 20 秒，不重试；超时后给中文说明而不是英文报错
+    const timeout = new Error('The operation was aborted due to timeout');
+    timeout.name = 'TimeoutError';
+    mockedFetch.mockRejectedValueOnce(timeout);
+    const res = await run(path);
+    expect(res.status).toBe(502);
+    expect(mockedFetch).toHaveBeenCalledTimes(6);
+    expect(timeoutSpy).toHaveBeenLastCalledWith(20000);
+    expect(await res.text()).toContain('片源服务器 20 秒内没有返回');
+
+    // 播放列表两次都连不上：502，说明连不上片源
+    mockedFetch.mockRejectedValue(new Error('上游请求失败: UND_ERR_CONNECT_TIMEOUT Connect Timeout Error'));
+    const dead = await run(path);
+    expect(dead.status).toBe(502);
+    expect(mockedFetch).toHaveBeenCalledTimes(8);
+    expect(await dead.text()).toContain('连不上片源服务器（UND_ERR_CONNECT_TIMEOUT）');
+    timeoutSpy.mockRestore();
   });
 });
 

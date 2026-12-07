@@ -43,10 +43,24 @@ import type { SourceConfig } from '@/lib/types';
 
 const TIMEOUT_MS = 8000;
 const MAX_RETRIES = 1;
+/**
+ * 播放列表（.m3u8）一次给足的时间。列表是播放的第一步，CDN 边缘还没缓存的长列表第一次完整取会超过 8 秒
+ * （2026-12-07 实测：金鹰 18 万字节的列表 8 秒 × 2 次都超时、返回 502，紧接着再取只要 1.8 秒）。
+ * 所以列表单独放宽、不重试；分片和密钥仍是短超时 + 重试。
+ */
+const PLAYLIST_TIMEOUT_MS = 20_000;
 const PEEK_BYTES = 16;
 
 function isSSRFRejection(err: unknown): boolean {
   return err instanceof Error && /被拒绝/.test(err.message);
+}
+
+/** 连接层面的瞬时失败（连不上、被断开）：和「等满了还没返回」不同，多半再试一次就好 */
+function isTransientConnectFailure(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    /CONNECT_TIMEOUT|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EPIPE|UND_ERR_SOCKET|other side closed/i.test(err.message)
+  );
 }
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -62,6 +76,7 @@ export interface CastLinkBody {
   title?: unknown;
   year?: unknown;
   sources?: unknown;
+  upgrade?: unknown;
 }
 
 /** 换线需要知道「这一集是哪部片的第几集、站内还有哪些源」 */
@@ -153,8 +168,23 @@ export async function handleCastLink(req: Request): Promise<Response> {
   // 不给用户一个 500
   try {
     const verdict = await probeCastTargetCached(url);
-    // 能取到，或者说不清（超时 / 连接失败）：照常签发，未知的原因由面板标注「未确认」
-    if (verdict.verdict === 'ok' || verdict.verdict === 'unknown') return issue(url, verdict);
+    // 能取到：照常签发
+    if (verdict.verdict === 'ok') return issue(url, verdict);
+    if (verdict.verdict === 'unknown') {
+      // 说不清（超时 / 连接失败）：默认照常签发，面板标注「未确认」。
+      // 面板可以再带 upgrade=true 请求一次：多花几秒去找一条「确定能取到」的线路——
+      // 2026-12-07 实测有 CDN 对 3 秒的预检不回应，对正式请求却回 403，照常签发等于给了条播不了的地址
+      if (body.upgrade === true) {
+        const ctx = parseContext(body, url);
+        if (ctx) {
+          const alt = await findCastAlternative(ctx);
+          if (alt.url && alt.verdict?.verdict === 'ok' && alt.via) {
+            return issue(alt.url, alt.verdict, { ...alt.via, unconfirmed: true });
+          }
+        }
+      }
+      return issue(url, verdict);
+    }
 
     // 确定取不到：说明原因；带了影片信息就找替代线路
     const info = CAST_BLOCK_INFO[verdict.verdict];
@@ -531,11 +561,13 @@ export async function handleCastStream(req: Request, pathSegments: string[]): Pr
   let response: Response | undefined;
   let finalUrl = params.url;
   let lastError: unknown = null;
+  const playlistTarget = isM3u8TargetUrl(params.url);
+  const timeoutMs = playlistTarget ? PLAYLIST_TIMEOUT_MS : TIMEOUT_MS;
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
       const result = await fetchWithSafeRedirects(params.url, {
         headers,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       response = result.res;
       finalUrl = result.finalUrl;
@@ -548,11 +580,27 @@ export async function handleCastStream(req: Request, pathSegments: string[]): Pr
           status: 403,
         });
       }
+      // 播放列表已经等满 timeoutMs 就不再重试；只有连接层面的瞬时失败才再试一次
+      // （2026-12-07 实测金鹰的 CDN 偶尔连不上，紧接着再连 1.7 秒就取到）。分片和密钥照旧每次都重试
+      if (playlistTarget && attempt === 0 && !isTransientConnectFailure(err)) break;
     }
   }
   if (!response || !response.body) {
-    return new NextResponse(`直链上游请求失败: ${lastError instanceof Error ? lastError.message : '未知错误'}`, {
+    const timedOut = lastError instanceof Error && lastError.name === 'TimeoutError';
+    const message = lastError instanceof Error ? lastError.message.replace(/^上游请求失败:\s*/, '') : '未知错误';
+    const reason = timedOut
+      ? `片源服务器 ${Math.round(timeoutMs / 1000)} 秒内没有返回`
+      : isTransientConnectFailure(lastError)
+        ? `连不上片源服务器（${message.split(/\s/)[0]}）`
+        : message;
+    const hint = playlistTarget ? '这条线路太慢或已失效，请回播放页换线路或来源后重新生成。' : '稍等一下再试，或回播放页重新生成。';
+    return new NextResponse(`直链上游请求失败：${reason}。${hint}`, {
       status: 502,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      },
     });
   }
   if (response.status >= 400) return relayUpstreamError(response);

@@ -63,6 +63,8 @@ export interface CastVia {
   index: number;
   count: number;
   changedSource: boolean;
+  /** true = 原线路只是「没能确认可投」（检查超时），不是确定投不了 */
+  unconfirmed?: boolean;
 }
 
 export interface CastLinkRequest {
@@ -80,6 +82,11 @@ export interface CastLinkRequest {
   year?: string;
   /** 站内可用的其它来源 */
   sources?: SourceConfig[];
+  /**
+   * true = 原线路「说不清」（检查超时）时，也去找一条确定能取到的替代线路。
+   * 面板先拿到未确认的直链，再带这个标记在后台请求一次；只有找到确定能取到的才会换。
+   */
+  upgrade?: boolean;
 }
 
 /** 签发成功：path 是站内路径，调用方补上 origin；probe 为 null 表示没做预检 */
